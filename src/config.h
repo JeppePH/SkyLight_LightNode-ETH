@@ -15,6 +15,7 @@ extern IPAddress staticIP;
 extern String ledType;
 extern String colorOrder;
 extern uint16_t updateSpeed;
+extern uint16_t startUniverse; // base Art-Net universe for OUT0 (per-node offset)
 extern uint8_t mac[6];
 
 

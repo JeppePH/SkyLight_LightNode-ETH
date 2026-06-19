@@ -9,6 +9,7 @@ IPAddress staticIP = baseIP; // Default to baseIP
 String ledType = "WS2813";
 String colorOrder = "GRB";
 uint16_t updateSpeed = 60; // Hz
+uint16_t startUniverse = 0; // base Art-Net universe for OUT0 (per-node offset)
 
 uint8_t mac[6] = { 0x04, 0xE9, 0xE5, 0x00, 0x00, 0x01 };  // Define mac here
 
@@ -26,6 +27,7 @@ void saveSettingsToSD()
         file.print("LEDTYPE="); file.println(ledType);
         file.print("ORDER=");   file.println(colorOrder);
         file.print("HZ=");      file.println(updateSpeed);
+        file.print("STARTUNI=");file.println(startUniverse);
         file.print("MAC=");     file.println(macToString(mac));
 
         file.close();
@@ -58,6 +60,7 @@ void loadSettingsFromSD()
     String    newType = ledType;
     String    newOrd  = colorOrder;
     uint16_t  newHz   = updateSpeed;
+    uint16_t  newStartUni = startUniverse;
 
     bool sawKV = false;
     int legacyIdx = 0;
@@ -75,6 +78,7 @@ void loadSettingsFromSD()
             else if (k == "LEDTYPE") { newType = v; }
             else if (k == "ORDER")   { newOrd  = v; }
             else if (k == "HZ")      { newHz   = (uint16_t)v.toInt(); }
+            else if (k == "STARTUNI"){ newStartUni = (uint16_t)v.toInt(); }
             else if (k == "MAC")     { parseMAC(v, mac); }
             // ignore unknown keys
         } else {
@@ -102,6 +106,7 @@ void loadSettingsFromSD()
     ledType    = newType;
     colorOrder = newOrd;
     updateSpeed= newHz;
+    startUniverse = newStartUni;
 
     Serial.println(sawKV ? "Settings (KV) loaded from SD."
                          : "Settings (legacy) loaded from SD.");

@@ -227,9 +227,9 @@ void Artnet::sendPollReply(IPAddress pollerIP) {
 
     // 7) NetSwitch (bits 14..8 of first port’s 15-bit Port-Address)
     // 8) SubSwitch (bits 7..4 of first port’s Port-Address)
-    // We map universes linearly starting at startUniverse_ across outputs.
+    // We map universes linearly starting at startUniverse across outputs.
     const uint16_t firstPortPA =
-        (uint16_t)(0) + portsSent; // first universe in this reply
+        startUniverse + portsSent; // first universe in this reply
     p[18] = (uint8_t)((firstPortPA >> 8) & 0x7F);          // NetSwitch
     p[19] = (uint8_t)((firstPortPA >> 4) & 0x0F);          // SubSwitch (low nibble used)
 
@@ -287,7 +287,7 @@ void Artnet::sendPollReply(IPAddress pollerIP) {
     // 24) SwOut[4] – low nibble of output universes for this page
     for (uint8_t i = 0; i < 4; ++i) {
       if (i < portsThis) {
-        const uint16_t pa = (uint16_t)0 + portsSent + i;
+        const uint16_t pa = startUniverse + portsSent + i;
         p[190 + i] = (uint8_t)(pa & 0x0F);
       } else {
         p[190 + i] = 0x00;

@@ -9,7 +9,10 @@
 #include "interface.h"
 
 // ================== PARAMETERS / CONSTANTS ==================
-static const uint16_t kStartUniverse = 0; // set to 1 if your controller is 1-based
+// Base universe for OUT0 is the runtime config var `startUniverse` (config.cpp): the
+// 0-vs-1 numbering base, the same on every node. The node owns the local universe block
+// [startUniverse, startUniverse + kNumOutputs*UPO). Nodes are distinguished by IP (the
+// controller unicasts each node's universes to its IP), so universes may repeat per node.
 #define CHANNELS_PER_UNI 510              // 170 RGB pixels
 #define CHANNELS_PER_LED 3
 #define LEDS_PER_UNI (CHANNELS_PER_UNI / CHANNELS_PER_LED) // 170
@@ -46,6 +49,8 @@ static unsigned long lastLatchMs = 0;
 
 static bool gLinkUp = false;
 static uint32_t gLastLinkCheckMs = 0;
+static uint32_t gLastArtNetMs = 0;          // last time a DMX frame arrived
+static const uint32_t kArtNetTimeoutMs = 3000; // conn LED off after 3s no data
 static uint32_t pollLedTimer = 0;
 static const uint16_t pollLedDurationMs = 200;
 
@@ -75,6 +80,12 @@ static void initOcto()
         delete leds;
         leds = nullptr;
     }
+    // Force IOMUXC pad mux to GPIO (ALT5) for all data pins before begin().
+    // OctoWS2811::begin() writes the GPIO direction register directly without
+    // calling pinMode(), so pins whose mux isn't in GPIO mode silently won't drive.
+    for (uint8_t i = 0; i < kNumOutputs; ++i)
+        pinMode(kDataPins[i], OUTPUT);
+
     int cfg = octoConfigFromColorOrder(colorOrder);
     leds = new OctoWS2811(gLedsPerStrip, displayMemory, drawingMemory, cfg, kNumOutputs, (byte *)kDataPins);
     leds->begin();
@@ -87,9 +98,8 @@ static void initArtnet()
     artnet.begin(); // Ethernet is already up via QNEthernet
     artnet.setBroadcastAuto(Ethernet.localIP(), Ethernet.subnetMask());
 
-    artnet.setStartUniverse(kStartUniverse); // base universe for OUT0
-    // (Optional) if you later expose UPO via UI:
-    // artnet.setUniversesPerOutput(gUniversesPerOut);
+    artnet.setStartUniverse(startUniverse);          // per-node base universe for OUT0
+    artnet.setUniversesPerOutput(gUniversesPerOut);  // keep poll-reply + tracking in sync
 }
 
 static void initNetwork()
@@ -218,11 +228,11 @@ static void onDmxFrame(uint16_t uni, uint16_t len, uint8_t /*seq*/, uint8_t *dat
 {
     if (!leds)
         return;
-    if (uni < kStartUniverse)
+    if (uni < startUniverse)
         return;
 
     // ----- BLOCKED mapping: UPO universes per output -----
-    uint32_t rel = (uint32_t)uni - (uint32_t)kStartUniverse;
+    uint32_t rel = (uint32_t)uni - (uint32_t)startUniverse;
     uint8_t out = (uint8_t)(rel / gUniversesPerOut);   // which output
     uint16_t seg = (uint16_t)(rel % gUniversesPerOut); // universe# within that output
     if (out >= kNumOutputs)
@@ -250,6 +260,7 @@ static void onDmxFrame(uint16_t uni, uint16_t len, uint8_t /*seq*/, uint8_t *dat
     }
 
     gFrameDirty = true;
+    gLastArtNetMs = millis();
     ledWrite(PIN_LED_DMX, true);
 }
 
@@ -384,11 +395,10 @@ void setup()
     artnet.setArtDmxCallback(onDmxFrame);
     artnet.setArtSyncCallback(onArtSync);
 
-    ledWrite(PIN_LED_STATUS, true);
     Serial.println("Art-Net LED node booted.");
 
     Serial.printf("StartUni=%u, UPO=%u, Outputs=%u, LEDs/uni=%u, LEDs/out=%u\n",
-                  (unsigned)kStartUniverse, (unsigned)gUniversesPerOut,
+                  (unsigned)startUniverse, (unsigned)gUniversesPerOut,
                   (unsigned)kNumOutputs, (unsigned)LEDS_PER_UNI, (unsigned)gLedsPerStrip);
 }
 
@@ -408,17 +418,18 @@ void loop()
             gLinkUp = up;
             if (gLinkUp)
             {
-                ledWrite(PIN_LED_STATUS, true);
                 Serial.println("Link came UP. Re-init artnet + server.");
-                initArtnet();     // re-apply static IP/broadcast
-                setupWebServer(); // ensure HTTP server is listening
+                initArtnet();
+                setupWebServer();
             }
             else
             {
-                ledWrite(PIN_LED_STATUS, false);
                 Serial.println("Link went DOWN (cable unplugged?).");
             }
         }
+        // Conn LED: on only while Art-Net DMX data is actively flowing
+        bool artnetActive = gLinkUp && (millis() - gLastArtNetMs < kArtNetTimeoutMs);
+        ledWrite(PIN_LED_STATUS, artnetActive);
     }
 
     // Network / Art-Net

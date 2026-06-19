@@ -136,6 +136,15 @@ static const char htmlPage[] =
 
       <label for="updateSpeed">Update Speed (Hz)</label>
       <input type="number" id="updateSpeed" name="updateSpeed" value="%UPDATE_SPEED%">
+
+      <label for="startuni">First Universe (0 or 1)</label>
+      <input type="number" id="startuni" name="startuni" min="0" max="32767" value="%START_UNI%">
+      <div class="muted">
+        Base universe for OUT0 &mdash; set to match the controller's numbering
+        (<b>0</b> for 0-based, <b>1</b> for 1-based). The node then owns the local block
+        <b>[First .. First + 8&times;UPO &minus; 1]</b>. Use the <i>same</i> value on every
+        node; nodes are distinguished by IP, not by universe.
+      </div>
     </div>
   </div>
 
@@ -159,6 +168,7 @@ static void serveConfigPage(EthernetClient &client)
     s.replace("%SUBNET%", ipToString(subnetMask));
     s.replace("%GATEWAY%", ipToString(gateway));
     s.replace("%UPDATE_SPEED%", String(updateSpeed));
+    s.replace("%START_UNI%", String(startUniverse));
 
     s.replace("%WS2811_SELECTED%", (ledType == "WS2811") ? "selected" : "");
     s.replace("%WS2812_SELECTED%", (ledType == "WS2812") ? "selected" : "");
@@ -292,6 +302,13 @@ void handleWebServer()
                 else if (key == "updateSpeed")
                 {
                     updateSpeed = (uint16_t)val.toInt();
+                }
+                else if (key == "startuni")
+                {
+                    long u = val.toInt();
+                    if (u < 0) u = 0;
+                    if (u > 32767) u = 32767;
+                    startUniverse = (uint16_t)u;
                 }
             }
             start = amp + 1;
