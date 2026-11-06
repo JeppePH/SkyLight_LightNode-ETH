@@ -1,10 +1,10 @@
 #include "config.h"
 
 // Define configuration variables
-IPAddress baseIP(2, 200, 0, 100);
-IPAddress subnetMask(255, 0, 0, 0);
-IPAddress gateway(2, 0, 0, 1);
-IPAddress broadcastIP(2, 255, 255, 255);
+IPAddress baseIP(192, 168, 6, 100);
+IPAddress subnetMask(255, 255, 255, 0);
+IPAddress gateway(192, 168, 6, 1);
+IPAddress broadcastIP(192, 168, 6, 255);
 IPAddress staticIP = baseIP; // Default to baseIP
 String ledType = "WS2813";
 String colorOrder = "GRB";

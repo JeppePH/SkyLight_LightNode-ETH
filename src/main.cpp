@@ -28,7 +28,7 @@ static uint16_t gLedsPerStrip = LEDS_PER_UNI; // = 170 * gUniversesPerOut
 DMAMEM int displayMemory[(LEDS_PER_UNI * 4 * kNumOutputs * 3) / 4 + 32];
 int drawingMemory[(LEDS_PER_UNI * 4 * kNumOutputs * 3) / 4 + 32];
 
-int test_brightness = 25; // for test patterns
+int test_brightness = 100; // for test patterns
 
 static inline uint8_t scaleTest(uint8_t v) {
     return (uint16_t(v) * test_brightness) / 255;
