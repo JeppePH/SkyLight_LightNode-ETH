@@ -21,6 +21,21 @@ inline void ledWrite(uint8_t pin, bool on) {
   digitalWrite(pin, LED_ACTIVE_LOW ? !on : on);
 }
 
+// ===== Recovery button (fitted on hw v2.32; pin is unconnected on v2.3) =====
+// Button shorts the pin to GND when pressed. INPUT_PULLUP means an absent button
+// (v2.3) simply reads "not pressed", so one firmware serves both boards.
+constexpr uint8_t PIN_BUTTON = 32;
+constexpr bool BUTTON_ACTIVE_LOW = true;
+
+inline void buttonInit() {
+  pinMode(PIN_BUTTON, BUTTON_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
+}
+
+inline bool buttonPressed() {
+  const bool level = digitalRead(PIN_BUTTON);
+  return BUTTON_ACTIVE_LOW ? !level : level;
+}
+
 // ===== DIP SWITCH: directly on GPIO =====
 // DIP 1-4 (address) are reversed; DIP 5-8 (mode/UPO) retain their bit positions.
 constexpr uint8_t kDipPins[8] = {

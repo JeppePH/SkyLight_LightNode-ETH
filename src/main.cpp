@@ -54,6 +54,95 @@ static const uint32_t kArtNetTimeoutMs = 3000; // conn LED off after 3s no data
 static uint32_t pollLedTimer = 0;
 static const uint16_t pollLedDurationMs = 200;
 
+// ================== BOOT RECOVERY (button held at power-up) ==================
+//   hold  < 1 s   : ignored (normal boot)
+//   hold 1–10 s   : SAFE    - saved config ignored (NOT erased); defaults + DIP offset are used
+//   hold 10–20 s  : FACTORY - saved config erased; defaults + DIP offset are used
+//   hold > 20 s   : treated as a stuck button, ignored (so a jammed button can't wipe config)
+// The action is decided when the button is released. Status LED: off <1 s,
+// slow blink = SAFE armed, fast blink = FACTORY armed.
+enum BootRecovery : uint8_t
+{
+    RECOVERY_NONE = 0,
+    RECOVERY_SAFE,
+    RECOVERY_FACTORY
+};
+static BootRecovery gRecovery = RECOVERY_NONE;
+
+static const uint32_t kRecoverySafeMs = 1000;
+static const uint32_t kRecoveryFactoryMs = 10000;
+static const uint32_t kRecoveryStuckMs = 20000;
+
+static BootRecovery checkBootRecovery()
+{
+    buttonInit();
+    delay(20); // let the pull-up settle before sampling
+    Serial.printf("[Button] pin %u raw=%d pressed=%d\n",
+                  (unsigned)PIN_BUTTON, (int)digitalRead(PIN_BUTTON), (int)buttonPressed());
+    if (!buttonPressed())
+        return RECOVERY_NONE;
+
+    const uint32_t t0 = millis();
+    uint32_t lastPressedMs = t0;
+    uint32_t releasedSince = 0;
+    for (;;)
+    {
+        const uint32_t now = millis();
+        if (buttonPressed())
+        {
+            lastPressedMs = now;
+            releasedSince = 0;
+        }
+        else
+        {
+            if (!releasedSince)
+                releasedSince = now;
+            if (now - releasedSince >= 50) // released for 50 ms = debounced release
+                break;
+        }
+
+        const uint32_t held = now - t0;
+        if (held > kRecoveryStuckMs)
+        {
+            ledWrite(PIN_LED_STATUS, false);
+            Serial.println("[Recovery] button held > 20 s - treating as stuck, booting normally");
+            return RECOVERY_NONE;
+        }
+
+        bool on = false;
+        if (held >= kRecoveryFactoryMs)
+            on = (now / 100) & 1; // fast blink: FACTORY armed
+        else if (held >= kRecoverySafeMs)
+            on = (now / 500) & 1; // slow blink: SAFE armed
+        ledWrite(PIN_LED_STATUS, on);
+        delay(5);
+    }
+
+    ledWrite(PIN_LED_STATUS, false);
+    const uint32_t held = lastPressedMs - t0;
+    BootRecovery r = RECOVERY_NONE;
+    if (held >= kRecoveryFactoryMs)
+        r = RECOVERY_FACTORY;
+    else if (held >= kRecoverySafeMs)
+        r = RECOVERY_SAFE;
+
+    Serial.printf("[Recovery] button held %lu ms -> %s\n", (unsigned long)held,
+                  r == RECOVERY_FACTORY ? "FACTORY reset" : r == RECOVERY_SAFE ? "SAFE mode" : "ignored (too short)");
+
+    if (r != RECOVERY_NONE)
+    {
+        // Acknowledge: all three LEDs on for 1 s
+        ledWrite(PIN_LED_STATUS, true);
+        ledWrite(PIN_LED_DMX, true);
+        ledWrite(PIN_LED_POLL, true);
+        delay(1000);
+        ledWrite(PIN_LED_STATUS, false);
+        ledWrite(PIN_LED_DMX, false);
+        ledWrite(PIN_LED_POLL, false);
+    }
+    return r;
+}
+
 // ================== HELPERS ==================
 static inline int octoIndex(uint8_t out, uint16_t pixelInStrip)
 {
@@ -372,10 +461,25 @@ void setup()
     ledWrite(PIN_LED_DMX, false);
     ledWrite(PIN_LED_POLL, false);
 
+    // Recovery button (hw v2.32): decide Safe / Factory before any config is loaded
+    gRecovery = checkBootRecovery();
+
     // SD config
     if (SD.begin(BUILTIN_SDCARD))
     {
-        loadSettingsFromSD(); // loads staticIP, subnetMask, gateway, colorOrder, updateSpeed
+        if (gRecovery == RECOVERY_FACTORY)
+        {
+            SD.remove("config.txt");
+            Serial.println("[Recovery] FACTORY: saved config erased; using compiled defaults.");
+        }
+        else if (gRecovery == RECOVERY_SAFE)
+        {
+            Serial.println("[Recovery] SAFE: saved config ignored (kept on SD); using compiled defaults.");
+        }
+        else
+        {
+            loadSettingsFromSD(); // loads staticIP, subnetMask, gateway, colorOrder, updateSpeed
+        }
     }
     else
     {
@@ -397,6 +501,8 @@ void setup()
     artnet.setArtSyncCallback(onArtSync);
 
     Serial.println("Art-Net LED node booted.");
+    if (gRecovery == RECOVERY_SAFE)
+        Serial.println("*** SAFE MODE: running on defaults; saving in the web UI will overwrite the saved config ***");
 
     Serial.printf("StartUni=%u, UPO=%u, Outputs=%u, LEDs/uni=%u, LEDs/out=%u\n",
                   (unsigned)startUniverse, (unsigned)gUniversesPerOut,
@@ -432,6 +538,10 @@ void loop()
         bool artnetActive = gLinkUp && (millis() - gLastArtNetMs < kArtNetTimeoutMs);
         ledWrite(PIN_LED_STATUS, artnetActive);
     }
+
+    // Safe mode indicator: status LED heartbeat (1 Hz) for the whole session
+    if (gRecovery == RECOVERY_SAFE)
+        ledWrite(PIN_LED_STATUS, (millis() / 500) & 1);
 
     // Network / Art-Net
     uint16_t pkt = artnet.read();
