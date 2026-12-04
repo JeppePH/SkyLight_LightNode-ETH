@@ -12,7 +12,6 @@ extern IPAddress subnetMask;
 extern IPAddress gateway;
 extern IPAddress broadcastIP;
 extern IPAddress staticIP;
-extern String ledType;
 extern String colorOrder;
 extern uint16_t updateSpeed;
 extern uint16_t startUniverse; // base Art-Net universe for OUT0 (per-node offset)

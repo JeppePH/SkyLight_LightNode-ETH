@@ -193,6 +193,7 @@ struct DipWatcher
         bool lengthChanged = (upo != gUniversesPerOut);
         gUniversesPerOut = upo;
         gLedsPerStrip = (uint16_t)(LEDS_PER_UNI * gUniversesPerOut);
+        artnet.setUniversesPerOutput(gUniversesPerOut); // keep poll-reply mapping in sync even on UPO-only change
 
         // (Re)initialize subsystems as needed
         if (first || ((lastApplied & 0x0F) != (dip & 0x0F)))

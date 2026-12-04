@@ -22,7 +22,7 @@ inline void ledWrite(uint8_t pin, bool on) {
 }
 
 // ===== DIP SWITCH: directly on GPIO =====
-// Pins are listed left-to-right: leftmost DIP = bit7 (MSB), rightmost = bit0 (LSB).
+// DIP 1-4 (address) are reversed; DIP 5-8 (mode/UPO) retain their bit positions.
 constexpr uint8_t kDipPins[8] = {
   8, 7, 6, 5, 4, 3, 2, 1 
 };
@@ -43,7 +43,8 @@ inline uint8_t readDip8() {
   for (uint8_t i = 0; i < 8; ++i) {
     uint8_t b = (uint8_t)digitalRead(kDipPins[i]);   // 1 = HIGH, 0 = LOW
     if (DIP_ACTIVE_LOW) b = !b;                      // normalize so "ON" = 1
-    v |= (b & 0x01) << (7 - i);
+    uint8_t bit = i < 4 ? (uint8_t)(3 - i) : i;
+    v |= (b & 0x01) << bit;
   }
   return v;
 }

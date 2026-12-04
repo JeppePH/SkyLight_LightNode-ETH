@@ -6,7 +6,6 @@ IPAddress subnetMask(255, 255, 255, 0);
 IPAddress gateway(192, 168, 6, 1);
 IPAddress broadcastIP(192, 168, 6, 255);
 IPAddress staticIP = baseIP; // Default to baseIP
-String ledType = "WS2813";
 String colorOrder = "GRB";
 uint16_t updateSpeed = 60; // Hz
 uint16_t startUniverse = 0; // base Art-Net universe for OUT0 (per-node offset)
@@ -24,7 +23,6 @@ void saveSettingsToSD()
         file.print("BASE=");    file.println(ipToString(baseIP));
         file.print("SUBNET=");  file.println(ipToString(subnetMask));
         file.print("GATEWAY="); file.println(ipToString(gateway));
-        file.print("LEDTYPE="); file.println(ledType);
         file.print("ORDER=");   file.println(colorOrder);
         file.print("HZ=");      file.println(updateSpeed);
         file.print("STARTUNI=");file.println(startUniverse);
@@ -57,7 +55,6 @@ void loadSettingsFromSD()
     IPAddress newBase = baseIP;
     IPAddress newSub  = subnetMask;
     IPAddress newGw   = gateway;
-    String    newType = ledType;
     String    newOrd  = colorOrder;
     uint16_t  newHz   = updateSpeed;
     uint16_t  newStartUni = startUniverse;
@@ -75,7 +72,6 @@ void loadSettingsFromSD()
             if      (k == "BASE")    { stringToIP(v, newBase); }
             else if (k == "SUBNET")  { stringToIP(v, newSub); }
             else if (k == "GATEWAY") { stringToIP(v, newGw); }
-            else if (k == "LEDTYPE") { newType = v; }
             else if (k == "ORDER")   { newOrd  = v; }
             else if (k == "HZ")      { newHz   = (uint16_t)v.toInt(); }
             else if (k == "STARTUNI"){ newStartUni = (uint16_t)v.toInt(); }
@@ -90,7 +86,7 @@ void loadSettingsFromSD()
                 case 0: stringToIP(line, newBase); break;
                 case 1: stringToIP(line, newSub);  break;
                 case 2: stringToIP(line, newGw);   break;
-                case 3: newType = line;            break;
+                case 3: /* was ledType (removed); keep index for legacy order */ break;
                 case 4: newOrd  = line;            break;
                 case 5: newHz   = line.toInt();    break;
                 default: break;
@@ -103,7 +99,6 @@ void loadSettingsFromSD()
     baseIP     = newBase;
     subnetMask = newSub;
     gateway    = newGw;
-    ledType    = newType;
     colorOrder = newOrd;
     updateSpeed= newHz;
     startUniverse = newStartUni;

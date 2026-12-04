@@ -120,13 +120,6 @@ static const char htmlPage[] =
     </div>
 
     <div class="col">
-      <label for="ledtype">LED Type</label>
-      <select id="ledtype" name="ledtype">
-        <option value="WS2811" %WS2811_SELECTED%>WS2811</option>
-        <option value="WS2812" %WS2812_SELECTED%>WS2812</option>
-        <option value="WS2813" %WS2813_SELECTED%>WS2813</option>
-      </select>
-
       <label for="colororder">Color Order</label>
       <select id="colororder" name="colororder">
         <option value="GRB" %GRB_SELECTED%>GRB</option>
@@ -169,10 +162,6 @@ static void serveConfigPage(EthernetClient &client)
     s.replace("%GATEWAY%", ipToString(gateway));
     s.replace("%UPDATE_SPEED%", String(updateSpeed));
     s.replace("%START_UNI%", String(startUniverse));
-
-    s.replace("%WS2811_SELECTED%", (ledType == "WS2811") ? "selected" : "");
-    s.replace("%WS2812_SELECTED%", (ledType == "WS2812") ? "selected" : "");
-    s.replace("%WS2813_SELECTED%", (ledType == "WS2813") ? "selected" : "");
 
     s.replace("%GRB_SELECTED%", (colorOrder == "GRB") ? "selected" : "");
     s.replace("%RGB_SELECTED%", (colorOrder == "RGB") ? "selected" : "");
@@ -257,7 +246,6 @@ void handleWebServer()
     }
     else if (pathname == "/submit")
     {
-        IPAddress oldBase = baseIP;
         int dipOff = currentDipOffset(); // observed 0..15
 
         int start = 0;
@@ -290,10 +278,6 @@ void handleWebServer()
                 else if (key == "gateway")
                 {
                     stringToIP(val, gateway);
-                }
-                else if (key == "ledtype")
-                {
-                    ledType = val;
                 }
                 else if (key == "colororder")
                 {
