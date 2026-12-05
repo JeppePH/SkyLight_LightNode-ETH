@@ -7,6 +7,7 @@
 #include "config.h"
 #include "artnet.h"
 #include "interface.h"
+#include "status.h"
 
 // ================== PARAMETERS / CONSTANTS ==================
 // Base universe for OUT0 is the runtime config var `startUniverse` (config.cpp): the
@@ -47,6 +48,8 @@ static volatile bool gGotArtSync = false;
 static volatile bool gFrameDirty = false;
 static unsigned long lastLatchMs = 0;
 static uint32_t gLatchCount = 0; // frames pushed to the LEDs (used by the BENCH refresh-rate test)
+static uint32_t gDmxPackets = 0; // ArtDmx packets mapped to an output (web dashboard)
+static uint32_t gPollCount = 0;  // ArtPoll packets received (web dashboard)
 
 static bool gLinkUp = false;
 static uint32_t gLastLinkCheckMs = 0;
@@ -592,6 +595,7 @@ static void onDmxFrame(uint16_t uni, uint16_t len, uint8_t /*seq*/, uint8_t *dat
     }
 
     gFrameDirty = true;
+    gDmxPackets++;
     gLastArtNetMs = millis();
     ledWrite(PIN_LED_DMX, true);
 }
@@ -791,6 +795,22 @@ static void pollSerialCommands()
             n = 0; // overlong line: not a command
         }
     }
+}
+
+// ================== STATUS SNAPSHOT (web dashboard) ==================
+void collectNodeStatus(NodeStatus &s)
+{
+    s.mode = (uint8_t)gMode;
+    s.upo = gUniversesPerOut;
+    s.ledsPerOutput = gLedsPerStrip;
+    s.dip = gDip.stable;
+    s.recovery = (uint8_t)gRecovery;
+    s.linkUp = gLinkUp;
+    s.txnByArtnet = gTxnByArtnet;
+    s.latchCount = gLatchCount;
+    s.dmxPackets = gDmxPackets;
+    s.pollCount = gPollCount;
+    s.lastDmxAgeMs = gLastArtNetMs ? (uint32_t)(millis() - gLastArtNetMs) : 0xFFFFFFFFu;
 }
 
 // ================== SETUP / LOOP ==================
@@ -1004,6 +1024,7 @@ void loop()
 
         if (pkt == ART_POLL)
         {
+            gPollCount++;
             Serial.println("Art-Net Poll received.");
             ledWrite(PIN_LED_POLL, true);
             pollLedTimer = millis(); // start short blink timer

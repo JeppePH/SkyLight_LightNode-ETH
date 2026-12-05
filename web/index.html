@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyLED node</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="title">
+    <h1 id="name">SkyLED node</h1>
+    <div class="sub" id="hostline">&nbsp;</div>
+  </div>
+  <div class="actions">
+    <span id="linkbadge" class="badge">&hellip;</span>
+    <button id="identify" class="btn" type="button" title="Flash the status LEDs on this node so you can find it in the rack">Identify</button>
+  </div>
+</header>
+
+<div id="banners">
+  <div id="b-offline" class="banner bad" hidden>Lost contact with the node. Retrying&hellip;</div>
+  <div id="b-safe" class="banner warn" hidden><b>SAFE mode.</b> The node started on factory defaults and ignores its saved settings. Saving here overwrites the stored config; power-cycle without the button to return to it.</div>
+  <div id="b-pending" class="banner warn" hidden>
+    <span id="pendingText"></span>
+    <button id="confirmBtn" class="btn primary" type="button">Confirm now</button>
+  </div>
+  <div id="b-defaults" class="banner info" hidden>Running on <b>factory defaults</b> (nothing saved yet).</div>
+  <div id="b-locate" class="banner info" hidden>Identify is on &ndash; the status LEDs of this node are flashing.</div>
+</div>
+
+<main>
+  <section class="card" id="live">
+    <h2>Live</h2>
+    <dl class="kv">
+      <dt>Mode</dt><dd id="liveMode">&ndash;</dd>
+      <dt>Output</dt><dd id="liveOut">&ndash;</dd>
+      <dt>Art-Net data</dt><dd id="liveDmx">&ndash;</dd>
+      <dt>LED refresh</dt><dd id="liveShown">&ndash;</dd>
+      <dt>Controller</dt><dd id="liveCtl">&ndash;</dd>
+    </dl>
+    <div id="rateWarn" class="hint warnText" hidden></div>
+    <table class="outs" aria-label="Outputs">
+      <thead><tr><th>Output</th><th>Universes</th><th>LEDs</th><th>Data</th></tr></thead>
+      <tbody id="outs"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="node">
+    <h2>Node</h2>
+    <dl class="kv">
+      <dt>Address</dt><dd id="nodeAddr">&ndash;</dd>
+      <dt>Gateway</dt><dd id="nodeGw">&ndash;</dd>
+      <dt>MAC</dt><dd id="nodeMac">&ndash;</dd>
+      <dt>DIP switches</dt><dd id="nodeDip">&ndash;</dd>
+      <dt>Config</dt><dd id="nodeCfg">&ndash;</dd>
+      <dt>Uptime</dt><dd id="nodeUp">&ndash;</dd>
+      <dt>Firmware</dt><dd id="nodeFw">&ndash;</dd>
+    </dl>
+    <div class="row-actions">
+      <button id="restartBtn" class="btn" type="button">Restart node</button>
+    </div>
+  </section>
+
+  <section class="card wide" id="settings">
+    <h2>Settings</h2>
+    <form id="cfg" autocomplete="off" novalidate>
+      <fieldset>
+        <legend>Network</legend>
+        <label>Base IP
+          <input name="ipbase" inputmode="decimal" placeholder="2.0.0.100" spellcheck="false">
+        </label>
+        <div class="hint">The node's address is <b>Base IP + DIP&nbsp;1&ndash;4</b> on the last octet:
+          <b id="assigned">&ndash;</b>. The last octet of the base must be 1&ndash;239.</div>
+        <label>Subnet mask
+          <input name="subnet" inputmode="decimal" placeholder="255.0.0.0" spellcheck="false">
+        </label>
+        <label>Gateway
+          <input name="gateway" inputmode="decimal" placeholder="0.0.0.0" spellcheck="false">
+        </label>
+        <div class="hint">0.0.0.0 = no gateway (normal for a closed Art-Net network). A changed address is applied
+          immediately and must be <b>confirmed from the new address within 60&nbsp;s</b>; otherwise the node
+          goes back to the previous settings by itself.</div>
+      </fieldset>
+
+      <fieldset>
+        <legend>LED output</legend>
+        <label>Colour order
+          <select name="colororder">
+            <option value="GRB">GRB</option>
+            <option value="RGB">RGB</option>
+            <option value="BRG">BRG</option>
+          </select>
+        </label>
+        <div class="hint">Changing the colour order restarts the node.</div>
+        <label>Update speed (Hz)
+          <input name="updateSpeed" type="number" min="1" max="120" inputmode="numeric">
+        </label>
+        <label>First universe
+          <input name="startuni" type="number" min="0" max="32767" inputmode="numeric">
+        </label>
+        <div class="hint">Base universe of output 1 &ndash; match the controller's numbering (<b>0</b> or <b>1</b>).
+          Use the same value on every node; nodes are told apart by IP.</div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Art-Net identity</legend>
+        <label>Short name <span class="count" id="shortCount"></span>
+          <input name="shortname" maxlength="17" spellcheck="false">
+        </label>
+        <label>Long name <span class="count" id="longCount"></span>
+          <input name="longname" maxlength="63" spellcheck="false">
+        </label>
+        <div class="hint">Shown in controllers such as MadMapper. Leave blank for the default.</div>
+        <label class="check">
+          <input name="remoteprog" type="checkbox"> <b>Allow remote programming</b>
+        </label>
+        <div class="hint">Lets an Art-Net controller change this node's IP address (ArtIpProg) and its names and first
+          universe (ArtAddress). Untick to make the node ignore all of it. The &ldquo;locate&rdquo; flash command always works.</div>
+      </fieldset>
+
+      <div id="formMsg" class="formMsg" role="status" hidden></div>
+      <div class="row-actions">
+        <button id="saveBtn" class="btn primary" type="submit">Save</button>
+        <button id="revertBtn" class="btn" type="button">Revert</button>
+      </div>
+    </form>
+  </section>
+</main>
+
+<div id="overlay" class="overlay" hidden><div class="overlayBox"><div class="spinner"></div><div id="overlayText"></div></div></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

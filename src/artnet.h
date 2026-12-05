@@ -93,6 +93,8 @@ public:
   // Set by ArtAddress commands; main drives the LEDs from it.
   void setIndicatorMode(IndicatorMode m);
   IndicatorMode indicatorMode() const { return indMode; }
+  // Bit i set = output i received ArtDmx within the last few seconds (the web dashboard shows it)
+  uint8_t outputActivity() const { return activityMask(millis()); }
 
   // Source address of the packet read() just returned (for reachability checks)
   IPAddress lastRemote() const { return remoteIP; }
