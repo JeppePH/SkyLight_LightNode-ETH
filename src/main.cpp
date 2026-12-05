@@ -968,39 +968,48 @@ void loop()
     if (gRecovery == RECOVERY_SAFE)
         ledWrite(PIN_LED_STATUS, (millis() / 500) & 1);
 
-    // Network / Art-Net
-    uint16_t pkt = artnet.read();
-    artnet.service(); // delayed ArtPollReplies + reply-on-change notifications
-
-    // An ArtIpProg network change is confirmed by a controller reaching the node on the NEW address:
-    // a poll / data / address packet from another host in the new subnet, after the change was applied.
+    // Network / Art-Net.
     if (gTxnByArtnet && !netTxnPending())
         gTxnByArtnet = false; // confirmed, expired or rolled back by some other path
-    if (gTxnByArtnet && gTxnApplied && pkt &&
-        (pkt == ART_POLL || pkt == ART_DMX || pkt == ART_ADDRESS || pkt == ART_IPPROG))
+
+    // Drain everything that has arrived, not one packet per pass: controllers send bursts (MadMapper
+    // follows every ArtPoll with an "Art-Ext" packet within microseconds; at UPO 4 a frame is 32 ArtDmx
+    // universes) and the UDP queue used to hold ONE packet, so the newer packet overwrote the older one
+    // and the node never saw the poll (it never showed up in MadMapper). read() returns 0 for an empty
+    // queue and for a packet it ignores (e.g. Art-Ext); the count keeps one pass from running too long.
+    uint16_t pkt;
+    uint8_t rxBudget = 32;
+    while (rxBudget-- && (pkt = artnet.read()) != 0)
     {
-        const IPAddress want = nodeIpFor(baseIP);
-        const IPAddress from = artnet.lastRemote();
-        bool sameSubnet = true;
-        for (uint8_t i = 0; i < 4; ++i)
-            if ((from[i] & subnetMask[i]) != (want[i] & subnetMask[i]))
-                sameSubnet = false;
-        if (Ethernet.localIP() == want && from != want && sameSubnet)
+        // An ArtIpProg network change is confirmed by a controller reaching the node on the NEW address:
+        // a poll / data / address packet from another host in the new subnet, after the change was applied.
+        if (gTxnByArtnet && gTxnApplied &&
+            (pkt == ART_POLL || pkt == ART_DMX || pkt == ART_ADDRESS || pkt == ART_IPPROG))
         {
-            netTxnConfirm();
-            gTxnByArtnet = false;
-            Serial.printf("[ArtIpProg] confirmed: %s reached the node at %s - settings saved.\n",
-                          ipToString(from).c_str(), ipToString(want).c_str());
-            reportEvent(RC_POWER_OK, "IP change confirmed");
+            const IPAddress want = nodeIpFor(baseIP);
+            const IPAddress from = artnet.lastRemote();
+            bool sameSubnet = true;
+            for (uint8_t i = 0; i < 4; ++i)
+                if ((from[i] & subnetMask[i]) != (want[i] & subnetMask[i]))
+                    sameSubnet = false;
+            if (Ethernet.localIP() == want && from != want && sameSubnet)
+            {
+                netTxnConfirm();
+                gTxnByArtnet = false;
+                Serial.printf("[ArtIpProg] confirmed: %s reached the node at %s - settings saved.\n",
+                              ipToString(from).c_str(), ipToString(want).c_str());
+                reportEvent(RC_POWER_OK, "IP change confirmed");
+            }
+        }
+
+        if (pkt == ART_POLL)
+        {
+            Serial.println("Art-Net Poll received.");
+            ledWrite(PIN_LED_POLL, true);
+            pollLedTimer = millis(); // start short blink timer
         }
     }
-
-    if (pkt == ART_POLL)
-    {
-        Serial.println("Art-Net Poll received.");
-        ledWrite(PIN_LED_POLL, true);
-        pollLedTimer = millis(); // start short blink timer
-    }
+    artnet.service(); // delayed ArtPollReplies + reply-on-change notifications
     // --- Auto-off for Poll LED ---
     if (pollLedTimer && (millis() - pollLedTimer >= pollLedDurationMs))
     {

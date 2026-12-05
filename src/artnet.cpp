@@ -22,6 +22,10 @@ void Artnet::stop()
 void Artnet::begin()
 {
     bool ok = Udp.begin(ARTNET_PORT);
+    // QNEthernet's default receive queue holds ONE datagram and a newer one overwrites the older.
+    // Packets that arrive together (MadMapper's ArtPoll + Art-Ext pair, a frame of up to 32 ArtDmx
+    // universes) must all survive until the main loop has drained them.
+    Udp.setReceiveQueueCapacity(kRxQueuePackets);
     Serial.printf("[ArtNet] UDP %s on %u\n", ok ? "listening" : "FAILED", (unsigned)ARTNET_PORT);
 
     if (!seeded)

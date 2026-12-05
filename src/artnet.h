@@ -125,6 +125,7 @@ private:
   static constexpr uint32_t kMaxReplyDelayMs      = 1000;  // spec: random delay of up to 1 s
   static constexpr uint32_t kSubscriberTimeoutMs  = 15000; // controllers poll every 2.5-3 s
   static constexpr uint32_t kActivityTimeoutMs    = 3000;  // "data is being output" hold time
+  static constexpr size_t   kRxQueuePackets       = 64;    // UDP receive queue: a 32-universe frame + polls
   static constexpr uint32_t kMinChangeIntervalMs  = 250;   // coalesce on-change replies
 
   // One ArtPollReply carries up to 4 ports that share Net + Sub-Net (they only have the
