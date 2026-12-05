@@ -11,6 +11,9 @@ using namespace qindesign::network;
 #define ART_POLL_REPLY     0x2100  // LE
 #define ART_DMX            0x5000  // LE
 #define ART_SYNC           0x5200  // LE
+#define ART_ADDRESS        0x6000  // LE  remote programming (names, port-address, indicators)
+#define ART_IPPROG         0xF800  // LE  remote IP programming
+#define ART_IPPROG_REPLY   0xF900  // LE
 
 // Max packet size we accept (DMX=512 + header headroom)
 #define ARTNET_MAX_BUFFER  530
@@ -25,12 +28,39 @@ constexpr uint8_t kArtFwVersionLo = 0;
 
 // ArtPollReply NodeReport codes (Art-Net 4, Table 3) used by this node
 constexpr uint16_t RC_POWER_OK    = 0x0001; // Power on tests successful / running normally
+constexpr uint16_t RC_SH_NAME_OK  = 0x0006; // Short name programmed via ArtAddress
+constexpr uint16_t RC_LO_NAME_OK  = 0x0007; // Long name programmed via ArtAddress
 constexpr uint16_t RC_FACTORY_RES = 0x0010; // Factory reset has occurred
 
 // ---------- Callbacks ----------
 typedef void (*ArtDmxCallback)(uint16_t universe, uint16_t length, uint8_t sequence,
                                uint8_t *data, IPAddress remoteIP);
 typedef void (*ArtSyncCallback)(IPAddress remoteIP);
+
+// Front-panel indicator state a controller can request with ArtAddress (also Status1 bits 7-6)
+enum IndicatorMode : uint8_t { IND_NORMAL = 0, IND_MUTE, IND_LOCATE };
+
+// ArtAddress: the parts that change persistent settings, already decoded and translated into
+// this node's own terms. The callback owns the policy (lock switch, SAFE mode) and persistence.
+struct ArtAddressRequest {
+  bool     setShortName = false;
+  char     shortName[18] = {0};
+  bool     setLongName = false;
+  char     longName[64] = {0};
+  bool     setStartUniverse = false;   // new universe for OUT0 (the page's port address, translated)
+  uint16_t startUniverse = 0;
+};
+// Returns true if the changes were accepted and applied.
+typedef bool (*ArtAddressCallback)(const ArtAddressRequest &req);
+
+// ArtIpProg: the callback decides what to accept and reports the settings that will be in
+// effect afterwards (these go back to the controller in ArtIpProgReply).
+struct ArtIpProgRequest {
+  uint8_t   command = 0;   // bit7 enable, bit6 DHCP, bit4 gateway, bit3 defaults, bit2 IP, bit1 mask
+  IPAddress ip, mask, gw;
+};
+typedef void (*ArtIpProgCallback)(const ArtIpProgRequest &req, IPAddress &outIp, IPAddress &outMask,
+                                  IPAddress &outGw);
 
 // ---------- Class ----------
 class Artnet {
@@ -59,9 +89,13 @@ public:
   // NodeReport text: reported as "#cccc [nnnn] text" (cccc = code in hex, nnnn = reply counter).
   void setNodeReport(uint16_t code, const char *text);
 
-  // Indicators in Locate / Identify mode (Status1 bits 7-6 = 01) instead of Normal (11).
-  void setLocate(bool on);
-  bool locate() const { return locateMode; }
+  // Front-panel indicator mode: Normal (Status1 bits 7-6 = 11), Mute (10) or Locate/Identify (01).
+  // Set by ArtAddress commands; main drives the LEDs from it.
+  void setIndicatorMode(IndicatorMode m);
+  IndicatorMode indicatorMode() const { return indMode; }
+
+  // Source address of the packet read() just returned (for reachability checks)
+  IPAddress lastRemote() const { return remoteIP; }
 
   // Tell every controller that asked for "reply on change" that something changed.
   // (Coalesced: at most one burst of replies per kMinChangeIntervalMs.)
@@ -80,6 +114,8 @@ public:
   // Callbacks
   inline void setArtDmxCallback(ArtDmxCallback cb) { artDmxCallback = cb; }
   inline void setArtSyncCallback(ArtSyncCallback cb) { artSyncCallback = cb; }
+  inline void setArtAddressCallback(ArtAddressCallback cb) { artAddressCallback = cb; }
+  inline void setArtIpProgCallback(ArtIpProgCallback cb) { artIpProgCallback = cb; }
 
 private:
   static constexpr uint8_t  kNumPhysicalOutputs   = 8;     // always advertise 8 ports
@@ -131,7 +167,7 @@ private:
   char     longName[64]  = "SkyLED Node 8 x Art-Net Outputs by DESORB";
   uint16_t reportCode = RC_POWER_OK;
   char     reportText[48] = "OK";
-  bool     locateMode = false;
+  IndicatorMode indMode = IND_NORMAL;
   uint16_t replyCounter = 0;  // the [nnnn] in NodeReport, 0..9999
 
   // Per-output activity: "ArtDmx data is being output" (GoodOutputA bit 7) for 3 s after data
@@ -150,8 +186,12 @@ private:
   // Callbacks
   ArtDmxCallback  artDmxCallback  = nullptr;
   ArtSyncCallback artSyncCallback = nullptr;
+  ArtAddressCallback artAddressCallback = nullptr;
+  ArtIpProgCallback  artIpProgCallback  = nullptr;
 
   // Helpers
+  void     handleAddress();
+  void     handleIpProg();
   uint16_t portAddress(uint8_t port) const { return (uint16_t)((startUniverse + port * upo) & 0x7FFF); }
   uint8_t  activityMask(uint32_t now) const;
   uint8_t  buildPages(Page *pages) const;

@@ -19,6 +19,9 @@ String colorOrder = "GRB";
 uint16_t updateSpeed = 60;   // Hz
 uint16_t startUniverse = 0;  // base Art-Net universe for OUT0
 uint8_t mac[6] = {0x04, 0xE9, 0xE5, 0x00, 0x00, 0x01}; // replaced by initDeviceMAC()
+String customShortName;        // "" = default name
+String customLongName;         // "" = default name
+bool remoteProgEnabled = true; // ArtIpProg / ArtAddress programming allowed
 
 ConfigSource configSource = CFG_FACTORY_DEFAULTS;
 volatile bool gNetApplyRequested = false;
@@ -28,15 +31,28 @@ volatile bool gRestartRequested = false;
 static bool sdPresent = false;
 void configSetSdPresent(bool present) { sdPresent = present; }
 
+void configFactoryNetwork(IPAddress &base, IPAddress &mask, IPAddress &gw)
+{
+    base = IPAddress(2, 0, 0, 100);
+    mask = IPAddress(255, 0, 0, 0);
+    gw = IPAddress(0, 0, 0, 0);
+}
+
 void configSetDefaults()
 {
-    baseIP = IPAddress(2, 0, 0, 100);
-    subnetMask = IPAddress(255, 0, 0, 0);
-    gateway = IPAddress(0, 0, 0, 0);
+    configFactoryNetwork(baseIP, subnetMask, gateway);
     colorOrder = "GRB";
     updateSpeed = 60;
     startUniverse = 0;
+    customShortName = "";
+    customLongName = "";
+    remoteProgEnabled = true;
     configSource = CFG_FACTORY_DEFAULTS;
+}
+
+bool remoteProgAllowed()
+{
+    return remoteProgEnabled && configSource != CFG_SAFE_DEFAULTS;
 }
 
 const char *configSourceName()
@@ -71,6 +87,24 @@ bool validateNetwork(const IPAddress &base, const IPAddress &mask, const IPAddre
     {
         if (why)
             *why = netv::errText(e);
+        return false;
+    }
+    return true;
+}
+
+bool validateName(const String &name, size_t maxLen, const char **why)
+{
+    const char *msg = nullptr;
+    if (name.length() > maxLen)
+        msg = "Name is too long.";
+    else
+        for (unsigned i = 0; i < name.length(); ++i)
+            if (name[i] < 0x20 || name[i] > 0x7E)
+                msg = "Names may only contain printable ASCII characters.";
+    if (msg)
+    {
+        if (why)
+            *why = msg;
         return false;
     }
     return true;
@@ -216,6 +250,9 @@ static const uint16_t kCfgVersion = 1;
 static const int kCfgAddr = 0;
 static const uint32_t kIdMagic = 0x534B4944; // "SKID"
 static const int kIdAddr = 64;
+static const uint32_t kExtMagic = 0x53585431; // "SXT1"
+static const uint16_t kExtVersion = 1;
+static const int kExtAddr = 128;
 
 struct __attribute__((packed)) CfgBlob
 {
@@ -228,6 +265,20 @@ struct __attribute__((packed)) CfgBlob
     uint16_t hz;
     uint16_t startUni;
     char order[4];
+    uint32_t crc; // over everything above
+};
+
+// Art-Net names + remote-programming switch. Separate from CfgBlob so adding it did not
+// change (or invalidate) configs already stored by earlier firmware.
+struct __attribute__((packed)) ExtBlob
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t length;
+    uint8_t remoteProg; // 1 = allowed
+    uint8_t pad[3];
+    char shortName[18];
+    char longName[64];
     uint32_t crc; // over everything above
 };
 
@@ -273,8 +324,53 @@ static void fillBlob(CfgBlob &b)
     b.crc = crc32(&b, sizeof(b) - sizeof(b.crc));
 }
 
+static void fillExt(ExtBlob &e)
+{
+    memset(&e, 0, sizeof(e));
+    e.magic = kExtMagic;
+    e.version = kExtVersion;
+    e.length = sizeof(ExtBlob);
+    e.remoteProg = remoteProgEnabled ? 1 : 0;
+    strncpy(e.shortName, customShortName.c_str(), sizeof(e.shortName) - 1);
+    strncpy(e.longName, customLongName.c_str(), sizeof(e.longName) - 1);
+    e.crc = crc32(&e, sizeof(e) - sizeof(e.crc));
+}
+
+// Independent of the main config block: valid or not, it never blocks the network config.
+static void loadExt()
+{
+    ExtBlob e;
+    EEPROM.get(kExtAddr, e);
+    if (e.magic != kExtMagic || e.version != kExtVersion || e.length != sizeof(ExtBlob))
+        return; // never saved: defaults stay
+    if (crc32(&e, sizeof(e) - sizeof(e.crc)) != e.crc)
+    {
+        Serial.println("[Config] names/remote-programming block CRC mismatch - using defaults");
+        return;
+    }
+    e.shortName[sizeof(e.shortName) - 1] = '\0';
+    e.longName[sizeof(e.longName) - 1] = '\0';
+    const String s(e.shortName), l(e.longName);
+    if (validateName(s, 17, nullptr))
+        customShortName = s;
+    if (validateName(l, 63, nullptr))
+        customLongName = l;
+    remoteProgEnabled = (e.remoteProg != 0);
+}
+
+String artShortName()
+{
+    return customShortName.length() ? customShortName : deviceName();
+}
+
+String artLongName()
+{
+    return customLongName.length() ? customLongName : (deviceName() + " - 8 x Art-Net Outputs");
+}
+
 bool configLoadFlash()
 {
+    loadExt();
     CfgBlob b;
     EEPROM.get(kCfgAddr, b);
     if (b.magic != kCfgMagic || b.version != kCfgVersion || b.length != sizeof(CfgBlob))
@@ -340,9 +436,15 @@ bool configSave()
     fillBlob(b);
     EEPROM.put(kCfgAddr, b); // writes only the bytes that changed
 
+    ExtBlob e;
+    fillExt(e);
+    EEPROM.put(kExtAddr, e);
+
     CfgBlob rb;
     EEPROM.get(kCfgAddr, rb);
-    const bool ok = (memcmp(&rb, &b, sizeof(b)) == 0);
+    ExtBlob re;
+    EEPROM.get(kExtAddr, re);
+    const bool ok = (memcmp(&rb, &b, sizeof(b)) == 0) && (memcmp(&re, &e, sizeof(e)) == 0);
     if (ok)
     {
         configSource = CFG_FLASH;
@@ -361,6 +463,9 @@ void configEraseSaved()
     CfgBlob blank;
     memset(&blank, 0xFF, sizeof(blank));
     EEPROM.put(kCfgAddr, blank);
+    ExtBlob blankExt;
+    memset(&blankExt, 0xFF, sizeof(blankExt));
+    EEPROM.put(kExtAddr, blankExt);
     if (sdPresent && SD.exists("config.txt"))
         SD.remove("config.txt"); // otherwise the next boot would re-import it
     Serial.println("[Config] saved config erased (MAC identity kept).");

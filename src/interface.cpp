@@ -57,6 +57,30 @@ static String urlDecode(const String &in)
     return out;
 }
 
+// Values placed inside HTML attributes (names can contain quotes, &, <, >)
+static String htmlEscape(const String &in)
+{
+    String out;
+    out.reserve(in.length() + 8);
+    for (unsigned i = 0; i < in.length(); ++i)
+    {
+        const char c = in[i];
+        if (c == '&')
+            out += "&amp;";
+        else if (c == '<')
+            out += "&lt;";
+        else if (c == '>')
+            out += "&gt;";
+        else if (c == '"')
+            out += "&quot;";
+        else if (c == '\'')
+            out += "&#39;";
+        else
+            out += c;
+    }
+    return out;
+}
+
 static void sendHtml(EthernetClient &client, const char *status, const String &body)
 {
     client.print("HTTP/1.1 ");
@@ -87,6 +111,7 @@ static const char htmlPage[] =
  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,sans-serif;margin:2rem;max-width:760px}
  label{display:block;margin-top:1rem}
  input,select{padding:.5rem;font-size:1rem;width:100%;max-width:360px}
+ input[type=checkbox]{width:auto;margin-right:.5rem;transform:scale(1.2)}
  .row{display:flex;gap:1rem;flex-wrap:wrap}
  .col{flex:1 1 320px}
  .card{padding:1rem;border:1px solid #ddd;border-radius:.5rem}
@@ -144,6 +169,27 @@ static const char htmlPage[] =
     </div>
   </div>
 
+  <div class="row">
+    <div class="col">
+      <label for="shortname">Art-Net short name (max 17)</label>
+      <input id="shortname" name="shortname" maxlength="17" value="%SHORT_NAME%" placeholder="%DEFAULT_SHORT%">
+      <label for="longname">Art-Net long name (max 63)</label>
+      <input id="longname" name="longname" maxlength="63" value="%LONG_NAME%" placeholder="%DEFAULT_LONG%">
+      <div class="muted">Shown in controllers such as MadMapper. Leave blank for the default.</div>
+    </div>
+    <div class="col">
+      <label for="remoteprog"><input type="hidden" name="remoteprog" value="0">
+        <input type="checkbox" id="remoteprog" name="remoteprog" value="1" %REMOTE_CHECKED%>
+        <b>Allow remote programming</b></label>
+      <div class="muted">
+        Lets an Art-Net controller change this node's <b>IP address</b> (ArtIpProg) and its
+        <b>names and first universe</b> (ArtAddress). A remote IP change is applied live and rolls back
+        after 60&nbsp;s unless a controller reaches the node on the new address. Untick to make the node
+        ignore all of it. (Ignored anyway in SAFE mode; the &ldquo;locate&rdquo; flash command always works.)
+      </div>
+    </div>
+  </div>
+
   <p class="muted">
     A changed IP / mask / gateway is applied immediately and <b>must be confirmed</b> from the new address
     within 60&nbsp;s &mdash; otherwise the node reverts to the previous settings by itself.
@@ -192,6 +238,12 @@ static void serveConfigPage(EthernetClient &client)
     s.replace("%UPDATE_SPEED%", String(updateSpeed));
     s.replace("%START_UNI%", String(startUniverse));
 
+    s.replace("%SHORT_NAME%", htmlEscape(customShortName));
+    s.replace("%LONG_NAME%", htmlEscape(customLongName));
+    s.replace("%DEFAULT_SHORT%", htmlEscape(deviceName()));
+    s.replace("%DEFAULT_LONG%", htmlEscape(deviceName() + " - 8 x Art-Net Outputs"));
+    s.replace("%REMOTE_CHECKED%", remoteProgEnabled ? "checked" : "");
+
     s.replace("%GRB_SELECTED%", (colorOrder == "GRB") ? "selected" : "");
     s.replace("%RGB_SELECTED%", (colorOrder == "RGB") ? "selected" : "");
     s.replace("%BRG_SELECTED%", (colorOrder == "BRG") ? "selected" : "");
@@ -215,6 +267,8 @@ static void handleSubmit(EthernetClient &client, const String &query)
     IPAddress nBase = baseIP, nMask = subnetMask, nGw = gateway;
     String nOrder = colorOrder;
     long nHz = updateSpeed, nStart = startUniverse;
+    String nShort = customShortName, nLong = customLongName;
+    bool nRemote = remoteProgEnabled;
     String err;
 
     int start = 0;
@@ -261,6 +315,20 @@ static void handleSubmit(EthernetClient &client, const String &query)
             {
                 nStart = val.toInt();
             }
+            else if (key == "shortname")
+            {
+                val.trim();
+                nShort = val;
+            }
+            else if (key == "longname")
+            {
+                val.trim();
+                nLong = val;
+            }
+            else if (key == "remoteprog")
+            {
+                nRemote = (val == "1"); // the form sends 0, then 1 as well when the box is ticked
+            }
         }
         start = amp + 1;
     }
@@ -272,6 +340,10 @@ static void handleSubmit(EthernetClient &client, const String &query)
             err = why;
         else if (!validateRuntime(nOrder, nHz, nStart, &why))
             err = why;
+        else if (!validateName(nShort, 17, &why))
+            err = String("Short name: ") + why;
+        else if (!validateName(nLong, 63, &why))
+            err = String("Long name: ") + why;
     }
     if (err.length() > 0)
     {
@@ -283,11 +355,15 @@ static void handleSubmit(EthernetClient &client, const String &query)
 
     const bool netChanged = (nBase != baseIP) || (nMask != subnetMask) || (nGw != gateway);
     const bool orderChanged = (nOrder != colorOrder);
-    const bool runtimeChanged = ((uint16_t)nHz != updateSpeed) || ((uint16_t)nStart != startUniverse);
+    const bool runtimeChanged = ((uint16_t)nHz != updateSpeed) || ((uint16_t)nStart != startUniverse) ||
+                                (nShort != customShortName) || (nLong != customLongName);
 
     colorOrder = nOrder;
     updateSpeed = (uint16_t)nHz;
     startUniverse = (uint16_t)nStart;
+    customShortName = nShort;
+    customLongName = nLong;
+    remoteProgEnabled = nRemote;
     if (netChanged)
         netTxnBegin(nBase, nMask, nGw); // applied live by the main loop; persisted only once confirmed
     configSave();                       // runtime fields now; network fields only if/when confirmed

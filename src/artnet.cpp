@@ -99,11 +99,11 @@ void Artnet::setNodeReport(uint16_t code, const char *text)
     reportText[sizeof(reportText) - 1] = '\0';
     notifyChanged();
 }
-void Artnet::setLocate(bool on)
+void Artnet::setIndicatorMode(IndicatorMode m)
 {
-    if (on == locateMode)
+    if (m == indMode)
         return;
-    locateMode = on;
+    indMode = m;
     notifyChanged();
 }
 
@@ -259,8 +259,149 @@ uint16_t Artnet::read()
             artSyncCallback(remoteIP);
         return ART_SYNC;
     }
+    else if (opcode == ART_ADDRESS)
+    {
+        if (packetSize < 107)
+            return 0; // ArtAddress is 107 bytes (Command is the last field)
+        handleAddress();
+        return ART_ADDRESS;
+    }
+    else if (opcode == ART_IPPROG)
+    {
+        if (packetSize < 30)
+            return 0; // up to and including the gateway field
+        handleIpProg();
+        return ART_IPPROG;
+    }
 
     return 0; // unsupported
+}
+
+// ---------- Private: ArtAddress ----------
+// Layout: NetSwitch @12, BindIndex @13, PortName[18] @14, LongName[64] @32, SwIn[4] @96,
+// SwOut[4] @100, SubSwitch @104, AcnPriority @105, Command @106.
+//
+// A name is only changed if its first byte is non-zero (null = ignore). Port-Address fields
+// follow the spec: bit 7 set = program the low bits. A plain 0x00 should mean "reset to the
+// physical switch setting", but this node has no switch for it (the first universe is a stored
+// setting), and some controllers send 0x00 for "no change" - resetting the universe by
+// accident would silently misroute a whole installation. So 0x00 is treated as no change.
+//
+// This node's universes are one linear block: OUT(i) = firstUniverse + i * UPO. ArtAddress
+// can only address one page (BindIndex) of up to 4 ports, so the programmed Port-Address of that
+// page's FIRST port is translated back into the block's first universe; SwOut[1..3] are ignored.
+void Artnet::handleAddress()
+{
+    const uint8_t *b = packetBuffer;
+    ArtAddressRequest req;
+    bool any = false;
+
+    // Printable-ASCII only; anything else is ignored as a whole rather than half-applied.
+    auto cleanName = [](const uint8_t *src, size_t fieldLen, char *dst) -> bool
+    {
+        size_t n = 0;
+        while (n < fieldLen - 1 && src[n])
+        {
+            if (src[n] < 0x20 || src[n] > 0x7E)
+                return false;
+            dst[n] = (char)src[n];
+            n++;
+        }
+        dst[n] = '\0';
+        return n > 0;
+    };
+    if (b[14] && cleanName(&b[14], 18, req.shortName) && strcmp(req.shortName, shortName) != 0)
+    {
+        req.setShortName = true;
+        any = true;
+    }
+    if (b[32] && cleanName(&b[32], 64, req.longName) && strcmp(req.longName, longName) != 0)
+    {
+        req.setLongName = true;
+        any = true;
+    }
+
+    // Port-Address of the page named by BindIndex (0 or 1 = root)
+    Page pages[kNumPhysicalOutputs];
+    const uint8_t nPages = buildPages(pages);
+    const uint8_t bind = b[13];
+    const uint8_t pageIdx = (bind <= 1) ? 0 : (uint8_t)(bind - 1);
+    if (pageIdx < nPages)
+    {
+        const Page &pg = pages[pageIdx];
+        const uint16_t cur = portAddress(pg.firstPort);
+        uint8_t net = (cur >> 8) & 0x7F, sub = (cur >> 4) & 0x0F, uni = cur & 0x0F;
+        bool touched = false;
+        if (b[12] & 0x80)  { net = b[12] & 0x7F;  touched = true; }
+        if (b[104] & 0x80) { sub = b[104] & 0x0F; touched = true; }
+        if (b[100] & 0x80) { uni = b[100] & 0x0F; touched = true; }
+        if (touched)
+        {
+            const int32_t pa = ((int32_t)net << 8) | ((int32_t)sub << 4) | uni;
+            const int32_t first = pa - (int32_t)pg.firstPort * upo; // universe of OUT0
+            // The whole block of 8 outputs must stay inside the 15-bit Port-Address space
+            if (first >= 0 && first + (int32_t)kNumPhysicalOutputs * upo <= 0x8000 && first != startUniverse)
+            {
+                req.setStartUniverse = true;
+                req.startUniverse = (uint16_t)first;
+                any = true;
+            }
+        }
+    }
+
+    if (any && artAddressCallback)
+        artAddressCallback(req);
+
+    // Indicator commands are harmless, so they are never locked out
+    switch (b[106])
+    {
+    case 0x02: setIndicatorMode(IND_NORMAL); break; // AcLedNormal
+    case 0x03: setIndicatorMode(IND_MUTE);   break; // AcLedMute
+    case 0x04: setIndicatorMode(IND_LOCATE); break; // AcLedLocate
+    default: break; // merge / failsafe / direction / RDM commands do not apply to this node
+    }
+
+    // Spec: the node answers ArtAddress with a unicast ArtPollReply (all pages, no random delay)
+    sendPollReply(remoteIP);
+}
+
+// ---------- Private: ArtIpProg ----------
+// Layout: Command @14, ProgIp @16-19, ProgSm @20-23, ProgPort @24-25 (deprecated),
+// DefaultGateway @26-29. Reply (34 bytes): ProgIp @16, ProgSm @20, Status @26 (bit 6 = DHCP),
+// DefaultGateway @28.
+void Artnet::handleIpProg()
+{
+    const uint8_t *b = packetBuffer;
+
+    ArtIpProgRequest req;
+    req.command = b[14];
+    req.ip = IPAddress(b[16], b[17], b[18], b[19]);
+    req.mask = IPAddress(b[20], b[21], b[22], b[23]);
+    req.gw = IPAddress(b[26], b[27], b[28], b[29]);
+
+    // Default: report what is in effect now (this is also the answer to an enquiry-only packet)
+    IPAddress outIp = Ethernet.localIP();
+    IPAddress outMask = Ethernet.subnetMask();
+    IPAddress outGw = Ethernet.gatewayIP();
+    if (artIpProgCallback)
+        artIpProgCallback(req, outIp, outMask, outGw);
+
+    uint8_t p[34] = {0};
+    memcpy(&p[0], "Art-Net", 7);
+    p[8] = (uint8_t)(ART_IPPROG_REPLY & 0xFF);
+    p[9] = (uint8_t)(ART_IPPROG_REPLY >> 8);
+    p[11] = 14; // protocol revision
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        p[16 + i] = outIp[i];
+        p[20 + i] = outMask[i];
+        p[28 + i] = outGw[i];
+    }
+    // p[26] status: DHCP is never enabled on this node
+
+    Udp.beginPacket(remoteIP, ARTNET_PORT); // unicast to whoever asked
+    Udp.write(p, sizeof(p));
+    Udp.endPacket();
 }
 
 // ---------- Private: ArtPoll handling ----------
@@ -391,10 +532,22 @@ void Artnet::sendPollReply(IPAddress to, bool targeted, uint16_t bottom, uint16_
     const uint8_t active = activityMask(millis());
 
     replyCounter = (replyCounter + 1) % 10000; // NodeReport [nnnn]: one tick per answer
+    bool first = true;
     for (uint8_t i = 0; i < nPages; ++i)
     {
         if (targeted && !pageInRange(pages[i], bottom, top))
             continue;
+        if (!first)
+        {
+            // If the controller's MAC is not in our ARP table yet (right after boot or a re-address),
+            // lwIP parks only ONE packet while it asks for it, and a newer packet replaces the older.
+            // Give that ARP exchange ~1.5 ms to finish (keeping the stack running) so page 1
+            // is not lost when page 2 follows immediately.
+            const uint32_t t = micros();
+            while ((uint32_t)(micros() - t) < 1500)
+                Ethernet.loop();
+        }
+        first = false;
         sendPage(to, pages[i], (uint8_t)(i + 1), active);
     }
 }
@@ -436,7 +589,8 @@ void Artnet::sendPage(IPAddress to, const Page &pg, uint8_t bindIndex, uint8_t a
 
     // Status1: bits 7-6 indicator state (11 normal / 01 locate), bits 5-4 Port-Address authority
     // (10 = programmed by network or web browser: the first universe is set from the web UI).
-    p[23] = (uint8_t)(((locateMode ? 0x1 : 0x3) << 6) | (0x2 << 4));
+    const uint8_t indicator = (indMode == IND_LOCATE) ? 0x1 : (indMode == IND_MUTE) ? 0x2 : 0x3;
+    p[23] = (uint8_t)((indicator << 6) | (0x2 << 4));
 
     // ESTA manufacturer code (Lo, Hi): 0 = unset
     p[24] = 0x00;

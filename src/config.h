@@ -20,6 +20,11 @@ extern uint16_t updateSpeed;  // Hz
 extern uint16_t startUniverse; // base Art-Net universe for OUT0
 extern uint8_t mac[6];
 
+// Art-Net identity + remote programming (stored in their own flash block)
+extern String customShortName;   // "" = default SkyLED-XXXX   (max 17 chars)
+extern String customLongName;    // "" = default "SkyLED-XXXX - 8 x Art-Net Outputs" (max 63)
+extern bool remoteProgEnabled;   // allow ArtIpProg / ArtAddress changes from the network (default on)
+
 // Where the running config came from (shown in the web UI / serial).
 enum ConfigSource : uint8_t
 {
@@ -44,7 +49,20 @@ bool configSave();                   // flash (authoritative) + SD mirror (best 
 void configEraseSaved();             // flash config + SD config.txt; keeps the MAC identity
 void configSetSdPresent(bool present);
 
+// The standard (factory) network: 2.0.0.100 / 255.0.0.0 / no gateway.
+void configFactoryNetwork(IPAddress &base, IPAddress &mask, IPAddress &gw);
+
+// Remote (network) programming is refused in SAFE mode: that mode must never overwrite the
+// saved config on its own, and a controller is not "the user" confirming a save.
+bool remoteProgAllowed();
+
+// Names shown to Art-Net controllers: the custom name if one is set, else the identity default.
+String artShortName();
+String artLongName();
+
 // ---------------- Validation ----------------
+// Names: printable ASCII only, at most maxLen characters (empty is valid = use the default).
+bool validateName(const String &name, size_t maxLen, const char **why);
 // Both return true when valid; otherwise *why points at a human-readable reason.
 bool validateNetwork(const IPAddress &base, const IPAddress &mask, const IPAddress &gw, const char **why);
 bool validateRuntime(const String &order, long hz, long startUni, const char **why);

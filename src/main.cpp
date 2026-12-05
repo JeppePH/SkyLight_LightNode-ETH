@@ -181,12 +181,47 @@ static void initOcto()
     leds->show();
 }
 
+// ---- Remote (Art-Net) programming state ----
+// An ArtIpProg change is confirmed by a controller reaching the node on its NEW address
+// (an ArtPoll / ArtDmx / ArtAddress from an address in the new subnet), the Art-Net equivalent of
+// opening /confirm in the web UI. Otherwise it rolls back after kNetConfirmMs like any other change.
+static bool gTxnByArtnet = false; // the pending network change came from ArtIpProg
+static bool gTxnApplied = false;  // ...and has actually been applied to the interface
+
+// One-off events (name programmed, change rejected...) are shown in the NodeReport for a few seconds.
+static uint32_t sEventUntil = 0;
+static uint16_t sEventCode = RC_POWER_OK;
+static char sEventText[48] = "";
+
+static void refreshNodeReport(); // (below)
+
+static void reportEvent(uint16_t code, const char *text)
+{
+    sEventCode = code;
+    strncpy(sEventText, text, sizeof(sEventText) - 1);
+    sEventText[sizeof(sEventText) - 1] = '\0';
+    sEventUntil = millis() + 8000;
+    if (sEventUntil == 0)
+        sEventUntil = 1;
+    refreshNodeReport();
+}
+
 // What the node tells controllers about its state (ArtPollReply NodeReport "#cccc [nnnn] text").
 // Cheap and de-duplicated inside Artnet, so it is fine to call whenever the state may have changed.
 static void refreshNodeReport()
 {
+    if (sEventUntil)
+    {
+        if ((int32_t)(millis() - sEventUntil) < 0)
+        {
+            artnet.setNodeReport(sEventCode, sEventText);
+            return;
+        }
+        sEventUntil = 0;
+    }
     if (netTxnPending())
-        artnet.setNodeReport(RC_POWER_OK, "IP change UNCONFIRMED - open /confirm");
+        artnet.setNodeReport(RC_POWER_OK, gTxnByArtnet ? "IP change UNCONFIRMED - poll the new IP"
+                                                       : "IP change UNCONFIRMED - open /confirm");
     else if (configSource == CFG_SAFE_DEFAULTS)
         artnet.setNodeReport(RC_POWER_OK, "SAFE MODE - saved config ignored");
     else if (gRecovery == RECOVERY_FACTORY && configSource == CFG_FACTORY_DEFAULTS)
@@ -207,8 +242,8 @@ static void initArtnet()
     artnet.setRefreshRate((uint16_t)updateSpeed);    // max frame rate we process
 
     // One identity everywhere: SkyLED-AB12 (from the MAC) = Art-Net names = mDNS name = page title
-    artnet.setShortName(deviceName().c_str());
-    artnet.setLongName((deviceName() + " - 8 x Art-Net Outputs").c_str());
+    artnet.setShortName(artShortName().c_str());
+    artnet.setLongName(artLongName().c_str());
     refreshNodeReport();
 }
 
@@ -361,6 +396,8 @@ static void reapplyNetwork()
     initNetwork();
     initArtnet();
     setupWebServer();
+    if (gTxnByArtnet && netTxnPending())
+        gTxnApplied = true; // from now on a controller reaching us counts as the confirmation
 }
 
 // Settings that need no re-addressing: update-rate is read live by latchIfDue();
@@ -369,7 +406,147 @@ static void applyRuntimeConfig()
 {
     artnet.setStartUniverse(startUniverse);
     artnet.setRefreshRate((uint16_t)updateSpeed);
+    artnet.setShortName(artShortName().c_str()); // names may have been edited in the web UI
+    artnet.setLongName(artLongName().c_str());
     Serial.printf("[Config] applied: %u Hz, first universe %u\n", (unsigned)updateSpeed, (unsigned)startUniverse);
+}
+
+// ================== ART-NET REMOTE PROGRAMMING ==================
+// node address for a given base: base with the DIP offset added to the last octet
+static IPAddress nodeIpFor(const IPAddress &base)
+{
+    IPAddress ip = base;
+    int last = (int)base[3] + (int)dipOffset;
+    ip[3] = (uint8_t)(last > 254 ? 254 : last);
+    return ip;
+}
+
+// ArtAddress: names + first universe. Policy lives here (lock switch, SAFE mode); the Art-Net
+// layer only decodes the packet. Returns true if the changes were applied and saved.
+static bool onArtAddress(const ArtAddressRequest &r)
+{
+    if (!remoteProgAllowed())
+    {
+        const bool safe = (configSource == CFG_SAFE_DEFAULTS);
+        Serial.printf("[ArtAddress] ignored: %s\n", safe ? "SAFE mode" : "remote programming is locked");
+        reportEvent(RC_POWER_OK, safe ? "Remote prog refused: SAFE MODE" : "Remote programming is locked");
+        return false;
+    }
+
+    // Validate everything first so a bad field never half-applies the packet
+    const char *why = nullptr;
+    if (r.setStartUniverse && !validateRuntime(colorOrder, updateSpeed, r.startUniverse, &why))
+    {
+        Serial.printf("[ArtAddress] rejected: %s\n", why ? why : "invalid universe");
+        reportEvent(RC_POWER_OK, "Universe programming rejected");
+        return false;
+    }
+
+    if (r.setShortName)
+    {
+        customShortName = r.shortName;
+        artnet.setShortName(artShortName().c_str());
+        reportEvent(RC_SH_NAME_OK, "Short name programmed");
+        Serial.printf("[ArtAddress] short name -> %s\n", r.shortName);
+    }
+    if (r.setLongName)
+    {
+        customLongName = r.longName;
+        artnet.setLongName(artLongName().c_str());
+        reportEvent(RC_LO_NAME_OK, "Long name programmed");
+        Serial.printf("[ArtAddress] long name -> %s\n", r.longName);
+    }
+    if (r.setStartUniverse)
+    {
+        startUniverse = r.startUniverse;
+        artnet.setStartUniverse(startUniverse); // now: the ArtPollReply to this very packet must show it
+        gRuntimeApplyRequested = true;          // the main loop still pushes the rest of the runtime config
+        reportEvent(RC_POWER_OK, "Universe programmed");
+        Serial.printf("[ArtAddress] first universe -> %u\n", (unsigned)r.startUniverse);
+    }
+    configSave();
+    return true;
+}
+
+// ArtIpProg: the node's address is baseIP + DIP offset, so the requested absolute IP becomes
+// base = requested - offset. The change uses the same commit-confirm transaction as the web UI,
+// except that the confirmation is a controller reaching the node at its new address.
+static void onArtIpProg(const ArtIpProgRequest &r, IPAddress &outIp, IPAddress &outMask, IPAddress &outGw)
+{
+    // What the reply reports unless something is accepted below: the settings in effect
+    outIp = nodeIpFor(baseIP);
+    outMask = subnetMask;
+    outGw = gateway;
+
+    if (!(r.command & 0x80))
+        return; // bit 7 clear = enquiry only
+
+    if (!remoteProgAllowed())
+    {
+        const bool safe = (configSource == CFG_SAFE_DEFAULTS);
+        Serial.printf("[ArtIpProg] ignored: %s\n", safe ? "SAFE mode" : "remote programming is locked");
+        reportEvent(RC_POWER_OK, safe ? "Remote prog refused: SAFE MODE" : "Remote programming is locked");
+        return;
+    }
+    if (netTxnPending())
+    {
+        Serial.println("[ArtIpProg] ignored: the previous network change is not confirmed yet");
+        reportEvent(RC_POWER_OK, "IP change refused: one is pending");
+        return;
+    }
+    if (r.command & 0x40)
+    {
+        Serial.println("[ArtIpProg] DHCP requested - not supported, ignored");
+        reportEvent(RC_POWER_OK, "DHCP is not supported");
+        return;
+    }
+
+    IPAddress nBase = baseIP, nMask = subnetMask, nGw = gateway;
+    if (r.command & 0x08) // return all three parameters to their defaults
+    {
+        configFactoryNetwork(nBase, nMask, nGw);
+    }
+    else
+    {
+        if (r.command & 0x04) // program IP address
+        {
+            if (r.ip[3] < dipOffset)
+            {
+                Serial.printf("[ArtIpProg] rejected: %s is below this node's DIP offset (%u)\n",
+                              ipToString(r.ip).c_str(), (unsigned)dipOffset);
+                reportEvent(RC_POWER_OK, "IP rejected: below DIP offset");
+                return;
+            }
+            nBase = r.ip;
+            nBase[3] = (uint8_t)(r.ip[3] - dipOffset);
+        }
+        if (r.command & 0x02) // program subnet mask
+            nMask = r.mask;
+        if (r.command & 0x10) // program default gateway
+            nGw = r.gw;
+    }
+
+    if (nBase == baseIP && nMask == subnetMask && nGw == gateway)
+        return; // nothing would change
+
+    const char *why = nullptr;
+    if (!validateNetwork(nBase, nMask, nGw, &why))
+    {
+        Serial.printf("[ArtIpProg] rejected: %s\n", why ? why : "invalid network settings");
+        reportEvent(RC_POWER_OK, "IP programming rejected");
+        return;
+    }
+
+    netTxnBegin(nBase, nMask, nGw); // live now, saved only once a controller reaches the new address
+    gTxnByArtnet = true;
+    gTxnApplied = false;
+    gNetApplyRequested = true; // re-addressed ~300 ms from now, after the reply has left
+    outIp = nodeIpFor(nBase);
+    outMask = nMask;
+    outGw = nGw;
+    Serial.printf("[ArtIpProg] accepted: %s mask %s gw %s - moving now, rolls back in %u s unless a controller polls the new address\n",
+                  ipToString(outIp).c_str(), ipToString(outMask).c_str(), ipToString(outGw).c_str(),
+                  (unsigned)(kNetConfirmMs / 1000));
 }
 
 // ================== ART-NET CALLBACKS ==================
@@ -603,6 +780,8 @@ void setup()
     // Bind callbacks after DIP may have re-initialized Art-Net
     artnet.setArtDmxCallback(onDmxFrame);
     artnet.setArtSyncCallback(onArtSync);
+    artnet.setArtAddressCallback(onArtAddress);
+    artnet.setArtIpProgCallback(onArtIpProg);
 
     Serial.println("Art-Net LED node booted.");
     if (gRecovery == RECOVERY_SAFE)
@@ -685,6 +864,30 @@ void loop()
     // Network / Art-Net
     uint16_t pkt = artnet.read();
     artnet.service(); // delayed ArtPollReplies + reply-on-change notifications
+
+    // An ArtIpProg network change is confirmed by a controller reaching the node on the NEW address:
+    // a poll / data / address packet from another host in the new subnet, after the change was applied.
+    if (gTxnByArtnet && !netTxnPending())
+        gTxnByArtnet = false; // confirmed, expired or rolled back by some other path
+    if (gTxnByArtnet && gTxnApplied && pkt &&
+        (pkt == ART_POLL || pkt == ART_DMX || pkt == ART_ADDRESS || pkt == ART_IPPROG))
+    {
+        const IPAddress want = nodeIpFor(baseIP);
+        const IPAddress from = artnet.lastRemote();
+        bool sameSubnet = true;
+        for (uint8_t i = 0; i < 4; ++i)
+            if ((from[i] & subnetMask[i]) != (want[i] & subnetMask[i]))
+                sameSubnet = false;
+        if (Ethernet.localIP() == want && from != want && sameSubnet)
+        {
+            netTxnConfirm();
+            gTxnByArtnet = false;
+            Serial.printf("[ArtIpProg] confirmed: %s reached the node at %s - settings saved.\n",
+                          ipToString(from).c_str(), ipToString(want).c_str());
+            reportEvent(RC_POWER_OK, "IP change confirmed");
+        }
+    }
+
     if (pkt == ART_POLL)
     {
         Serial.println("Art-Net Poll received.");
@@ -711,4 +914,29 @@ void loop()
         latchIfDue();
         break; // ART_TIMED / ART_SYNC
     }
+
+    // Indicator mode requested by a controller (ArtAddress): Locate = rapid flashing so the node
+    // can be found in a rack, Mute = all LEDs off. Runs last so it wins over the normal LED logic.
+    static IndicatorMode shownInd = IND_NORMAL;
+    const IndicatorMode im = artnet.indicatorMode();
+    if (im == IND_LOCATE)
+    {
+        const bool on = (millis() / 125) & 1; // 4 Hz, all three together
+        ledWrite(PIN_LED_STATUS, on);
+        ledWrite(PIN_LED_DMX, on);
+        ledWrite(PIN_LED_POLL, on);
+    }
+    else if (im == IND_MUTE)
+    {
+        ledWrite(PIN_LED_STATUS, false);
+        ledWrite(PIN_LED_DMX, false);
+        ledWrite(PIN_LED_POLL, false);
+    }
+    else if (shownInd != IND_NORMAL)
+    {
+        ledWrite(PIN_LED_STATUS, false); // hand back to the normal LED logic from a clean state
+        ledWrite(PIN_LED_DMX, false);
+        ledWrite(PIN_LED_POLL, false);
+    }
+    shownInd = im;
 }
