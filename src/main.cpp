@@ -181,14 +181,35 @@ static void initOcto()
     leds->show();
 }
 
+// What the node tells controllers about its state (ArtPollReply NodeReport "#cccc [nnnn] text").
+// Cheap and de-duplicated inside Artnet, so it is fine to call whenever the state may have changed.
+static void refreshNodeReport()
+{
+    if (netTxnPending())
+        artnet.setNodeReport(RC_POWER_OK, "IP change UNCONFIRMED - open /confirm");
+    else if (configSource == CFG_SAFE_DEFAULTS)
+        artnet.setNodeReport(RC_POWER_OK, "SAFE MODE - saved config ignored");
+    else if (gRecovery == RECOVERY_FACTORY && configSource == CFG_FACTORY_DEFAULTS)
+        artnet.setNodeReport(RC_FACTORY_RES, "Factory reset - running on defaults");
+    else if (configSource == CFG_FACTORY_DEFAULTS)
+        artnet.setNodeReport(RC_POWER_OK, "OK - factory defaults");
+    else
+        artnet.setNodeReport(RC_POWER_OK, "OK");
+}
+
 static void initArtnet()
 {
     artnet.stop();  // close any existing socket before rebinding
     artnet.begin(); // Ethernet is already up via QNEthernet
-    artnet.setBroadcastAuto(Ethernet.localIP(), Ethernet.subnetMask());
 
     artnet.setStartUniverse(startUniverse);          // per-node base universe for OUT0
     artnet.setUniversesPerOutput(gUniversesPerOut);  // keep poll-reply + tracking in sync
+    artnet.setRefreshRate((uint16_t)updateSpeed);    // max frame rate we process
+
+    // One identity everywhere: SkyLED-AB12 (from the MAC) = Art-Net names = mDNS name = page title
+    artnet.setShortName(deviceName().c_str());
+    artnet.setLongName((deviceName() + " - 8 x Art-Net Outputs").c_str());
+    refreshNodeReport();
 }
 
 static void initNetwork()
@@ -199,12 +220,25 @@ static void initNetwork()
 
     // Bring up Ethernet (QNEthernet supports this overload)
     IPAddress dns(0, 0, 0, 0);
+    if (MDNS)
+        MDNS.end(); // re-registered below once the interface has its new address
+    Ethernet.setHostname(deviceName().c_str());
     Ethernet.begin(mac, staticIP, dns, gateway, subnetMask);
-    // Ethernet.setHostname("SkyLED");
 
     if (!Ethernet.waitForLocalIP(3000))
     {
         Serial.println("[Net] No local IP after 3s");
+    }
+
+    // mDNS (must come after Ethernet.begin): reach the node as http://skyled-ab12.local
+    if (MDNS.begin(deviceHostname().c_str()))
+    {
+        MDNS.addService("_http", "_tcp", 80);
+        Serial.printf("[Net] mDNS: %s.local\n", deviceHostname().c_str());
+    }
+    else
+    {
+        Serial.println("[Net] mDNS failed to start");
     }
 }
 
@@ -222,6 +256,18 @@ static inline void blackoutAll()
     leds->show();
     gFrameDirty = false;
     gGotArtSync = false;
+}
+
+// Node address = base IP + DIP(1-4) offset on the last octet. validateNetwork() guarantees
+// baseIP[3] <= 239, so base + 15 can never overflow the octet (the clamp is defensive only).
+static void computeStaticIp(uint8_t dip)
+{
+    dipOffset = dip & 0x0F;
+    staticIP = baseIP;
+    int lastOctet = (int)baseIP[3] + (int)dipOffset;
+    if (lastOctet > 254)
+        lastOctet = 254;
+    staticIP[3] = (uint8_t)lastOctet;
 }
 
 // ================== DIP WATCHER ==================
@@ -269,10 +315,7 @@ struct DipWatcher
             blackoutAll();
 
         // DIP 1–4: IP last octet offset (0..15), add to config base
-        staticIP = baseIP;
-        int lastOctet = (int)baseIP[3] + (int)(dip & 0x0F);
-        if (lastOctet > 254) lastOctet = 254;
-        staticIP[3] = (uint8_t)lastOctet;
+        computeStaticIp(dip);
 
         // DIP 5–6: Mode
         gMode = static_cast<RunMode>((dip >> 4) & 0x03);
@@ -307,6 +350,27 @@ struct DipWatcher
                       (unsigned)gMode, (unsigned)gUniversesPerOut, (unsigned)gLedsPerStrip);
     }
 } gDip;
+
+// Re-address the node LIVE (no reboot). Used when the web UI changes the network settings
+// and again if an unconfirmed change is rolled back.
+static void reapplyNetwork()
+{
+    computeStaticIp(gDip.stable);
+    Serial.printf("[Net] applying IP=%s mask=%s gw=%s\n", ipToString(staticIP).c_str(),
+                  ipToString(subnetMask).c_str(), ipToString(gateway).c_str());
+    initNetwork();
+    initArtnet();
+    setupWebServer();
+}
+
+// Settings that need no re-addressing: update-rate is read live by latchIfDue();
+// the universe base also has to reach the Art-Net object (poll reply).
+static void applyRuntimeConfig()
+{
+    artnet.setStartUniverse(startUniverse);
+    artnet.setRefreshRate((uint16_t)updateSpeed);
+    Serial.printf("[Config] applied: %u Hz, first universe %u\n", (unsigned)updateSpeed, (unsigned)startUniverse);
+}
 
 // ================== ART-NET CALLBACKS ==================
 static void onArtSync(IPAddress)
@@ -464,29 +528,69 @@ void setup()
     // Recovery button (hw v2.32): decide Safe / Factory before any config is loaded
     gRecovery = checkBootRecovery();
 
-    // SD config
-    if (SD.begin(BUILTIN_SDCARD))
+    // SD card: no longer the config store (that is internal flash). It is an optional
+    // import/export channel and the recovery-flag channel for boards without the button.
+    const bool sdOk = SD.begin(BUILTIN_SDCARD);
+    configSetSdPresent(sdOk);
+    if (sdOk)
     {
-        if (gRecovery == RECOVERY_FACTORY)
+        // An empty FACTORY.TXT or SAFE.TXT on the card triggers the same recovery as the
+        // button (this is how a v2.3 board, which has no button, recovers). One-shot: consumed here.
+        const bool flagFactory = SD.exists("FACTORY.TXT");
+        const bool flagSafe = SD.exists("SAFE.TXT");
+        if (flagFactory)
+            SD.remove("FACTORY.TXT");
+        if (flagSafe)
+            SD.remove("SAFE.TXT");
+        if (flagFactory && gRecovery < RECOVERY_FACTORY)
         {
-            SD.remove("config.txt");
-            Serial.println("[Recovery] FACTORY: saved config erased; using compiled defaults.");
+            gRecovery = RECOVERY_FACTORY;
+            Serial.println("[Recovery] FACTORY.TXT found on SD");
         }
-        else if (gRecovery == RECOVERY_SAFE)
+        else if (flagSafe && gRecovery < RECOVERY_SAFE)
         {
-            Serial.println("[Recovery] SAFE: saved config ignored (kept on SD); using compiled defaults.");
-        }
-        else
-        {
-            loadSettingsFromSD(); // loads staticIP, subnetMask, gateway, colorOrder, updateSpeed
+            gRecovery = RECOVERY_SAFE;
+            Serial.println("[Recovery] SAFE.TXT found on SD");
         }
     }
     else
     {
-        Serial.println("SD init failed; using compiled defaults.");
+        Serial.println("SD not available - fine, the config lives in internal flash.");
     }
 
-    // Initialize subsystems using current config; DIP will immediately re-apply/override
+    // Configuration: factory defaults first, then whatever the boot mode allows on top
+    configSetDefaults();
+    switch (gRecovery)
+    {
+    case RECOVERY_FACTORY:
+        configEraseSaved();
+        Serial.println("[Recovery] FACTORY: saved config erased; running on factory defaults.");
+        break;
+    case RECOVERY_SAFE:
+        configSource = CFG_SAFE_DEFAULTS;
+        Serial.println("[Recovery] SAFE: saved config left untouched; running on factory defaults.");
+        break;
+    default:
+        if (configLoadFlash())
+        {
+            Serial.println("[Config] loaded from internal flash.");
+        }
+        else if (configImportFromSD())
+        {
+            Serial.println("[Config] imported config.txt from SD; storing it in flash.");
+            configSave();
+        }
+        else
+        {
+            Serial.println("[Config] nothing saved yet - running on factory defaults.");
+        }
+        break;
+    }
+    Serial.printf("[Config] %s | base=%s mask=%s gw=%s | order=%s %uHz startUni=%u\n", configSourceName(),
+                  ipToString(baseIP).c_str(), ipToString(subnetMask).c_str(), ipToString(gateway).c_str(),
+                  colorOrder.c_str(), (unsigned)updateSpeed, (unsigned)startUniverse);
+
+    // Identity (MAC) must exist before the network comes up
     initDeviceMAC();
     // initNetwork(), initOcto(), initArtnet(), setupWebServer() are all called by gDip.begin()
     // below with the correct UPO-derived stripLen. Do NOT call initOcto() here first — it would
@@ -534,9 +638,44 @@ void loop()
                 Serial.println("Link went DOWN (cable unplugged?).");
             }
         }
+        refreshNodeReport(); // e.g. "UNCONFIRMED" appears / clears as the commit-confirm state changes
         // Conn LED: on only while Art-Net DMX data is actively flowing
         bool artnetActive = gLinkUp && (millis() - gLastArtNetMs < kArtNetTimeoutMs);
         ledWrite(PIN_LED_STATUS, artnetActive);
+    }
+
+    // ---- Config changes requested by the web UI ----
+    static bool netApplyPending = false;
+    static uint32_t netApplyAt = 0;
+    if (gNetApplyRequested)
+    {
+        gNetApplyRequested = false;
+        netApplyPending = true;
+        netApplyAt = millis() + 300; // let the HTTP response leave on the OLD address first
+    }
+    if (netApplyPending && (int32_t)(millis() - netApplyAt) >= 0)
+    {
+        netApplyPending = false;
+        reapplyNetwork();
+    }
+    if (netTxnExpired())
+    {
+        Serial.println("[Net] network change NOT confirmed in time - rolling back to the previous settings.");
+        netTxnRollback();
+        reapplyNetwork();
+    }
+    if (gRuntimeApplyRequested)
+    {
+        gRuntimeApplyRequested = false;
+        applyRuntimeConfig();
+    }
+    if (gRestartRequested && !netTxnPending()) // never restart with an unconfirmed network change
+    {
+        gRestartRequested = false;
+        Serial.println("[Config] restarting to apply the new color order...");
+        for (uint32_t t = millis(); millis() - t < 400;)
+            Ethernet.loop(); // let the HTTP response drain
+        SCB_AIRCR = 0x05FA0004;
     }
 
     // Safe mode indicator: status LED heartbeat (1 Hz) for the whole session
@@ -545,6 +684,7 @@ void loop()
 
     // Network / Art-Net
     uint16_t pkt = artnet.read();
+    artnet.service(); // delayed ArtPollReplies + reply-on-change notifications
     if (pkt == ART_POLL)
     {
         Serial.println("Art-Net Poll received.");

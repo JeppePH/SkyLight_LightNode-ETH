@@ -37,7 +37,11 @@ inline bool buttonPressed() {
 }
 
 // ===== DIP SWITCH: directly on GPIO =====
-// DIP 1-4 (address) are reversed; DIP 5-8 (mode/UPO) retain their bit positions.
+// Pins are listed left to right. Bit order is the same for every group: the LEFTMOST switch
+// of a group is its LSB, the rightmost its MSB.
+//   DIP 1-4 = node IP offset  (DIP1=+1, DIP2=+2, DIP3=+4, DIP4=+8)
+//   DIP 5-6 = run mode        (DIP5=bit0, DIP6=bit1)
+//   DIP 7-8 = universes/out   (DIP7=bit0, DIP8=bit1; UPO = value + 1)
 constexpr uint8_t kDipPins[8] = {
   8, 7, 6, 5, 4, 3, 2, 1 
 };
@@ -58,8 +62,7 @@ inline uint8_t readDip8() {
   for (uint8_t i = 0; i < 8; ++i) {
     uint8_t b = (uint8_t)digitalRead(kDipPins[i]);   // 1 = HIGH, 0 = LOW
     if (DIP_ACTIVE_LOW) b = !b;                      // normalize so "ON" = 1
-    uint8_t bit = i < 4 ? (uint8_t)(3 - i) : i;
-    v |= (b & 0x01) << bit;
+    v |= (b & 0x01) << i;                            // DIP1 -> bit0 ... DIP8 -> bit7
   }
   return v;
 }

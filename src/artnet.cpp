@@ -2,8 +2,7 @@
 
 // ---------- Ctor ----------
 Artnet::Artnet()
-    : broadcastIP(255, 255, 255, 255),
-      packetSize(0),
+    : packetSize(0),
       lastOpcode(0),
       lastSequence(0),
       lastUniverse(0),
@@ -13,6 +12,10 @@ Artnet::Artnet()
 void Artnet::stop()
 {
     Udp.stop();
+    // Replies still waiting for their random delay belong to the old socket/address.
+    // Subscribers are kept: after a live IP change they get the new address pushed to them.
+    for (auto &p : pending)
+        p.used = false;
 }
 
 // ---------- Public: begin ----------
@@ -21,58 +24,19 @@ void Artnet::begin()
     bool ok = Udp.begin(ARTNET_PORT);
     Serial.printf("[ArtNet] UDP %s on %u\n", ok ? "listening" : "FAILED", (unsigned)ARTNET_PORT);
 
-    // Compute default broadcast from current IP/mask if available
-    IPAddress ip = Ethernet.localIP();
-    IPAddress mask = Ethernet.subnetMask();
-    if (mask != IPAddress(0, 0, 0, 0))
+    if (!seeded)
     {
-        uint32_t ip32 = (uint32_t)ip;
-        uint32_t mask32 = (uint32_t)mask;
-        uint32_t bc32 = (ip32 & mask32) | (~mask32);
-        broadcastIP = IPAddress(bc32);
+        // The reply delay must differ between nodes powered up in the same instant, and the
+        // boot time alone is nearly identical across a rack: mix in the (unique) MAC.
+        uint8_t m[6];
+        Ethernet.macAddress(m);
+        const uint32_t macPart = ((uint32_t)m[2] << 24) | ((uint32_t)m[3] << 16) | ((uint32_t)m[4] << 8) | m[5];
+        randomSeed(micros() ^ macPart);
+        seeded = true;
     }
-}
 
-// Optional legacy: static IP helper (not recommended if Ethernet already started)
-void Artnet::begin(uint8_t mac[], uint8_t ip[])
-{
-    Ethernet.begin(mac, IPAddress(ip[0], ip[1], ip[2], ip[3]));
-    Udp.begin(ARTNET_PORT);
-
-    IPAddress local = Ethernet.localIP();
-    IPAddress mask = Ethernet.subnetMask();
-    if (mask == IPAddress(0, 0, 0, 0))
-    {
-        // Guess a mask if not provided
-        uint8_t o0 = local[0];
-        if (o0 >= 1 && o0 <= 126)
-            mask = IPAddress(255, 0, 0, 0);
-        else if (o0 >= 128 && o0 <= 191)
-            mask = IPAddress(255, 255, 0, 0);
-        else
-            mask = IPAddress(255, 255, 255, 0);
-    }
-    uint32_t ip32 = (uint32_t)local;
-    uint32_t mask32 = (uint32_t)mask;
-    uint32_t bc32 = (ip32 & mask32) | (~mask32);
-    broadcastIP = IPAddress(bc32);
-}
-
-// ---------- Public: network helpers ----------
-void Artnet::setBroadcastAuto(IPAddress ip, IPAddress subnet)
-{
-    uint32_t ip32 = (uint32_t)ip;
-    uint32_t sn32 = (uint32_t)subnet;
-    uint32_t bc32 = (ip32 & sn32) | (~sn32);
-    broadcastIP = IPAddress(bc32);
-}
-void Artnet::setBroadcast(IPAddress bc)
-{
-    broadcastIP = bc;
-}
-void Artnet::setBroadcast(uint8_t bc[4])
-{
-    broadcastIP = IPAddress(bc[0], bc[1], bc[2], bc[3]);
+    // Anyone subscribed (reply-on-change) learns about the new address / mapping
+    notifyChanged();
 }
 
 // ---------- Public: identity ----------
@@ -80,20 +44,68 @@ void Artnet::setShortName(const char *s)
 {
     if (!s)
         return;
-    strncpy(shortName, s, 17);
-    shortName[17] = '\0';
+    char tmp[sizeof(shortName)];
+    strncpy(tmp, s, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    if (strcmp(tmp, shortName) == 0)
+        return;
+    memcpy(shortName, tmp, sizeof(shortName));
+    notifyChanged();
 }
 void Artnet::setLongName(const char *s)
 {
     if (!s)
         return;
-    strncpy(longName, s, 63);
-    longName[63] = '\0';
+    char tmp[sizeof(longName)];
+    strncpy(tmp, s, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    if (strcmp(tmp, longName) == 0)
+        return;
+    memcpy(longName, tmp, sizeof(longName));
+    notifyChanged();
 }
 
-// ---------- Public: mapping ----------
-void Artnet::setStartUniverse(uint16_t u) { startUniverse = u; }
-void Artnet::setUniversesPerOutput(uint8_t n) { upo = (n < 1) ? 1 : n; }
+// ---------- Public: mapping / status ----------
+void Artnet::setStartUniverse(uint16_t u)
+{
+    if (u == startUniverse)
+        return;
+    startUniverse = u;
+    notifyChanged();
+}
+void Artnet::setUniversesPerOutput(uint8_t n)
+{
+    const uint8_t v = (n < 1) ? 1 : n;
+    if (v == upo)
+        return;
+    upo = v;
+    notifyChanged();
+}
+void Artnet::setRefreshRate(uint16_t hz)
+{
+    if (hz == refreshHz)
+        return;
+    refreshHz = hz;
+    notifyChanged();
+}
+void Artnet::setNodeReport(uint16_t code, const char *text)
+{
+    if (!text)
+        text = "";
+    if (code == reportCode && strncmp(text, reportText, sizeof(reportText) - 1) == 0)
+        return;
+    reportCode = code;
+    strncpy(reportText, text, sizeof(reportText) - 1);
+    reportText[sizeof(reportText) - 1] = '\0';
+    notifyChanged();
+}
+void Artnet::setLocate(bool on)
+{
+    if (on == locateMode)
+        return;
+    locateMode = on;
+    notifyChanged();
+}
 
 // OUTi handles [start + i*UPO .. start + i*UPO + UPO-1]
 int8_t Artnet::universeToPortIndex(uint16_t universe) const
@@ -105,6 +117,68 @@ int8_t Artnet::universeToPortIndex(uint16_t universe) const
             return (int8_t)i;
     }
     return -1;
+}
+
+// Bit i set = output i got ArtDmx data within the last kActivityTimeoutMs
+uint8_t Artnet::activityMask(uint32_t now) const
+{
+    uint8_t m = 0;
+    for (uint8_t i = 0; i < kNumPhysicalOutputs; ++i)
+        if (portSeen[i] && (now - portLastDataMs[i]) < kActivityTimeoutMs)
+            m |= (uint8_t)(1u << i);
+    return m;
+}
+
+// ---------- Public: periodic work ----------
+void Artnet::notifyChanged()
+{
+    if (changeDirty)
+        return; // a burst is already scheduled and will carry the latest state
+    const uint32_t now = millis();
+    const uint32_t earliest = lastChangeSentMs + kMinChangeIntervalMs;
+    changeDueMs = ((int32_t)(now - earliest) < 0) ? earliest : now;
+    changeDirty = true;
+}
+
+void Artnet::service()
+{
+    const uint32_t now = millis();
+
+    // Output activity (GoodOutputA bit 7) turned on / timed out -> controllers should hear about it
+    const uint8_t mask = activityMask(now);
+    if (mask != lastActivityMask)
+    {
+        lastActivityMask = mask;
+        notifyChanged();
+    }
+
+    // Answer ArtPolls whose random delay has run out
+    for (auto &p : pending)
+    {
+        if (p.used && (int32_t)(now - p.dueMs) >= 0)
+        {
+            p.used = false;
+            sendPollReply(p.to, p.targeted, p.bottom, p.top);
+        }
+    }
+
+    // Reply-on-change (ArtPoll Flags bit 1): push the new state to every subscribed controller
+    if (changeDirty && (int32_t)(now - changeDueMs) >= 0)
+    {
+        changeDirty = false;
+        lastChangeSentMs = now;
+        for (auto &s : subscribers)
+        {
+            if (!s.used)
+                continue;
+            if ((now - s.lastPollMs) > kSubscriberTimeoutMs)
+            {
+                s.used = false; // controller went away
+                continue;
+            }
+            sendPollReply(s.ip);
+        }
+    }
 }
 
 // ---------- Public: read/process ----------
@@ -125,8 +199,8 @@ uint16_t Artnet::read()
     remoteIP = Udp.remoteIP();
     remotePort = Udp.remotePort();
 
-    // Validate 8-byte ID ("Art-Net\0")
-    if (memcmp(packetBuffer, "Art-Net", 7) != 0 || packetBuffer[7] != 0x00)
+    // Header: "Art-Net\0" + OpCode (+ ProtVer). Nothing shorter than that is valid.
+    if (packetSize < 12 || memcmp(packetBuffer, "Art-Net", 7) != 0 || packetBuffer[7] != 0x00)
     {
         return 0;
     }
@@ -137,6 +211,9 @@ uint16_t Artnet::read()
 
     if (opcode == ART_DMX)
     {
+        if (packetSize < 18)
+            return 0; // header incomplete
+
         // Seq @12, SubUni @14, Net @15
         lastSequence = packetBuffer[12];
 
@@ -153,10 +230,13 @@ uint16_t Artnet::read()
             return 0; // malformed
         lastLength = length;
 
-        // Mark port as "had data" if this universe belongs to any OUTi
+        // This universe belongs to one of our outputs: that output now has live data
         int8_t port = universeToPortIndex(universe);
         if (port >= 0)
-            portHadData[(uint8_t)port] = true;
+        {
+            portSeen[(uint8_t)port] = true;
+            portLastDataMs[(uint8_t)port] = millis();
+        }
 
         if (artDmxCallback)
         {
@@ -166,13 +246,15 @@ uint16_t Artnet::read()
     }
     else if (opcode == ART_POLL)
     {
-        Serial.print("[ArtNet] ArtPoll from ");
-        Serial.println(remoteIP);
-        sendPollReply(remoteIP);
+        if (packetSize < 14)
+            return 0; // spec: 14 bytes is the minimum valid ArtPoll
+        handlePoll();
         return ART_POLL;
     }
     else if (opcode == ART_SYNC)
     {
+        if (packetSize < 14)
+            return 0;
         if (artSyncCallback)
             artSyncCallback(remoteIP);
         return ART_SYNC;
@@ -181,170 +263,229 @@ uint16_t Artnet::read()
     return 0; // unsupported
 }
 
+// ---------- Private: ArtPoll handling ----------
+// ArtPoll layout: Flags @12, DiagPriority @13, TargetPortAddressTop @14-15 (BE),
+// TargetPortAddressBottom @16-17 (BE). Fields beyond the received length count as zero.
+//   Flags bit 1 = send ArtPollReply whenever node conditions change
+//   Flags bit 5 = targeted mode: only reply if subscribed to a Port-Address in [Bottom..Top]
+void Artnet::handlePoll()
+{
+    const uint8_t flags = packetBuffer[12];
+    const bool targeted = (flags & 0x20) != 0;
+    uint16_t top = (packetSize >= 16) ? (uint16_t)(((uint16_t)packetBuffer[14] << 8) | packetBuffer[15]) : 0;
+    uint16_t bottom = (packetSize >= 18) ? (uint16_t)(((uint16_t)packetBuffer[16] << 8) | packetBuffer[17]) : 0;
+    top &= 0x7FFF;
+    bottom &= 0x7FFF;
+
+    if (targeted)
+    {
+        Page pages[kNumPhysicalOutputs];
+        const uint8_t n = buildPages(pages);
+        bool any = false;
+        for (uint8_t i = 0; i < n && !any; ++i)
+            any = pageInRange(pages[i], bottom, top);
+        if (!any)
+            return; // none of our Port-Addresses is in the requested range: stay silent
+    }
+
+    if (flags & 0x02)
+        touchSubscriber(remoteIP);
+
+    queueReply(remoteIP, targeted, bottom, top);
+}
+
+// Reply after a random delay of up to 1 s (spec: reduces packet bunching on big networks)
+void Artnet::queueReply(IPAddress to, bool targeted, uint16_t bottom, uint16_t top)
+{
+    PendingReply *slot = nullptr;
+    for (auto &p : pending)
+    {
+        if (p.used && p.to == to)
+            return; // this controller is already going to get an answer
+        if (!p.used && !slot)
+            slot = &p;
+    }
+    if (!slot)
+    {
+        sendPollReply(to, targeted, bottom, top); // queue full (very busy network): answer now
+        return;
+    }
+    slot->used = true;
+    slot->to = to;
+    slot->dueMs = millis() + (uint32_t)random(0, (long)kMaxReplyDelayMs + 1);
+    slot->targeted = targeted;
+    slot->bottom = bottom;
+    slot->top = top;
+}
+
+void Artnet::touchSubscriber(IPAddress ip)
+{
+    const uint32_t now = millis();
+    Subscriber *slot = nullptr;
+    for (auto &s : subscribers)
+    {
+        if (s.used && s.ip == ip)
+        {
+            s.lastPollMs = now;
+            return;
+        }
+        if (!s.used && !slot)
+            slot = &s;
+    }
+    if (!slot)
+    {
+        // Full: replace the controller we have heard from least recently
+        slot = &subscribers[0];
+        for (auto &s : subscribers)
+            if ((now - s.lastPollMs) > (now - slot->lastPollMs))
+                slot = &s;
+    }
+    slot->used = true;
+    slot->ip = ip;
+    slot->lastPollMs = now;
+}
+
 // ---------- Private: ArtPollReply ----------
-void Artnet::sendPollReply(IPAddress pollerIP) {
-  // We must unicast to controller (poll sender). Spec forbids broadcast for PollReply.
-  IPAddress localIP = Ethernet.localIP();
-  uint8_t mac6[6];
-  Ethernet.macAddress(mac6);
+// Group the 8 outputs into reply pages (BindIndex 1..n): up to 4 ports per page, all in the same
+// Net + Sub-Net because the reply only carries one NetSwitch/SubSwitch plus a low nibble per port.
+uint8_t Artnet::buildPages(Page *pages) const
+{
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < kNumPhysicalOutputs; ++i)
+    {
+        if (n > 0)
+        {
+            Page &cur = pages[n - 1];
+            if (cur.count < kPortsPerPage && (portAddress(cur.firstPort) >> 4) == (portAddress(i) >> 4))
+            {
+                cur.count++;
+                continue;
+            }
+        }
+        pages[n].firstPort = i;
+        pages[n].count = 1;
+        n++;
+    }
+    return n;
+}
 
-//   const char *shortName = shortName // from your .h (setter)
-//   const char *longName  = longName;  // from your .h (setter)
+// Does any universe this page listens to fall in [bottom..top]? (a page covers its ports' whole UPO blocks)
+bool Artnet::pageInRange(const Page &pg, uint16_t bottom, uint16_t top) const
+{
+    if (bottom > top)
+    {
+        const uint16_t t = bottom;
+        bottom = top;
+        top = t;
+    }
+    const uint32_t lo = portAddress(pg.firstPort);
+    const uint32_t hi = (uint32_t)portAddress(pg.firstPort + pg.count - 1) + upo - 1;
+    return lo <= top && hi >= bottom;
+}
 
-  // We have 8 logical outputs -> two replies of max 4 ports each
-  const uint8_t totalPorts = 8;
-  uint8_t portsSent = 0;
-  uint8_t bindIndex = 1;
+void Artnet::sendPollReply(IPAddress to, bool targeted, uint16_t bottom, uint16_t top)
+{
+    // Spec: ArtPollReply is UNICAST to the controller (broadcast is not allowed).
+    Page pages[kNumPhysicalOutputs];
+    const uint8_t nPages = buildPages(pages);
+    const uint8_t active = activityMask(millis());
 
-  while (portsSent < totalPorts) {
-    const uint8_t portsThis = (uint8_t)min<uint8_t>(4, totalPorts - portsSent);
+    replyCounter = (replyCounter + 1) % 10000; // NodeReport [nnnn]: one tick per answer
+    for (uint8_t i = 0; i < nPages; ++i)
+    {
+        if (targeted && !pageInRange(pages[i], bottom, top))
+            continue;
+        sendPage(to, pages[i], (uint8_t)(i + 1), active);
+    }
+}
 
-    // ArtPollReply minimum length is 207 bytes (spec); we’ll build full block incl. fillers.
-    // We’ll zero-init everything so omitted fields are clean.
+void Artnet::sendPage(IPAddress to, const Page &pg, uint8_t bindIndex, uint8_t activeMask)
+{
+    const IPAddress localIP = Ethernet.localIP();
+    uint8_t mac6[6];
+    Ethernet.macAddress(mac6);
+
+    // Full-length reply, zero-filled so every field we don't use is clean.
     uint8_t p[239] = {0};
 
-    // 1) ID[8]
+    // ID[8] + OpCode (OpPollReply 0x2100, little-endian)
     memcpy(&p[0], "Art-Net", 7);
-    p[7] = 0x00;
+    p[8] = 0x00;
+    p[9] = 0x21;
 
-    // 2) OpCode (OpPollReply = 0x2100, little-endian)
-    p[8]  = 0x00;
-    p[9]  = 0x21;
-
-    // 3) IP Address[4] (MSB first in array entries)
+    // IP address (first entry = most significant byte) and port (always 0x1936, little-endian)
     p[10] = localIP[0];
     p[11] = localIP[1];
     p[12] = localIP[2];
     p[13] = localIP[3];
-
-    // 4) Port (always 0x1936), little-endian
     p[14] = 0x36;
     p[15] = 0x19;
 
-    // 5–6) VersInfoH/L (Node firmware version – your choice)
-    p[16] = 0x01; // 1.0
-    p[17] = 0x00;
+    // Firmware revision
+    p[16] = kArtFwVersionHi;
+    p[17] = kArtFwVersionLo;
 
-    // 7) NetSwitch (bits 14..8 of first port’s 15-bit Port-Address)
-    // 8) SubSwitch (bits 7..4 of first port’s Port-Address)
-    // We map universes linearly starting at startUniverse across outputs.
-    const uint16_t firstPortPA =
-        startUniverse + (uint16_t)portsSent * upo; // first universe in this reply (UPO-aware)
-    p[18] = (uint8_t)((firstPortPA >> 8) & 0x7F);          // NetSwitch
-    p[19] = (uint8_t)((firstPortPA >> 4) & 0x0F);          // SubSwitch (low nibble used)
+    // NetSwitch / SubSwitch: bits 14-8 / 7-4 of the page's first Port-Address
+    const uint16_t firstPA = portAddress(pg.firstPort);
+    p[18] = (uint8_t)((firstPA >> 8) & 0x7F);
+    p[19] = (uint8_t)((firstPA >> 4) & 0x0F);
 
-    // 9–10) OEM (use 0xFFFF for dev)
-    p[20] = 0xFF; // OemHi
-    p[21] = 0xFF; // OemLo
+    // OEM (0xFFFF = development)
+    p[20] = 0xFF;
+    p[21] = 0xFF;
 
-    // 11) UBEA Version (0 = none)
-    p[22] = 0x00;
+    // Status1: bits 7-6 indicator state (11 normal / 01 locate), bits 5-4 Port-Address authority
+    // (10 = programmed by network or web browser: the first universe is set from the web UI).
+    p[23] = (uint8_t)(((locateMode ? 0x1 : 0x3) << 6) | (0x2 << 4));
 
-    // 12) Status1 (bits per spec). Indicators normal (11), Port addr authority front panel (01), ROM boot=0, RDM=0, UBEA present=0
-    p[23] = 0b11010000; // 0xD0
+    // ESTA manufacturer code (Lo, Hi): 0 = unset
+    p[24] = 0x00;
+    p[25] = 0x00;
 
-    // 13–14) ESTA manufacturer code (Lo, Hi). 0x0000 if unset.
-    p[24] = 0x00; // EstaManLo
-    p[25] = 0x00; // EstaManHi
+    // ShortName[18] / LongName[64]
+    memcpy(&p[26], shortName, strnlen(shortName, 17)); // p[] is zero-filled, so these stay terminated
+    memcpy(&p[44], longName, strnlen(longName, 63));
 
-    // 15) ShortName[18] (17 chars + null)
-    strncpy((char*)&p[26], shortName ? shortName : "SkyLED Node", 17);
-    p[26 + 17] = '\0';
+    // NodeReport[64]: "#cccc [nnnn] text" (cccc = hex code from Table 3, nnnn = answer counter)
+    char report[64];
+    snprintf(report, sizeof(report), "#%04x [%04u] %s", (unsigned)reportCode, (unsigned)replyCounter, reportText);
+    memcpy(&p[108], report, strnlen(report, 63));
 
-    // 16) LongName[64]
-    strncpy((char*)&p[44], longName ? longName : "SkyLED Teensy4.1 (8x Art-Net outputs)", 63);
-    p[44 + 63] = '\0';
-
-    // 17) NodeReport[64] – “#xxxx [yyyy] zzz…”
-    static uint16_t bootCounter = 0;
-    bootCounter = (bootCounter + 1) % 10000;
-    char nodeReport[64];
-    snprintf(nodeReport, sizeof(nodeReport), "#0001 [%04u] OK", bootCounter);
-    memcpy(&p[108], nodeReport, strnlen(nodeReport, 63) + 1);
-
-    // 18–19) NumPortsHi/Lo  (max 4 per reply)
-    p[172] = 0x00;            // Hi
-    p[173] = portsThis;       // Lo
-
-    // 20) PortTypes[4] – set outputs as Art-Net->DMX (bit7=1), DMX512 (type 0)
-    for (uint8_t i = 0; i < 4; ++i) {
-      p[174 + i] = (i < portsThis) ? 0x80 : 0x00;
+    // NumPorts (max 4 per reply) and per-port arrays
+    p[172] = 0x00;
+    p[173] = pg.count;
+    for (uint8_t i = 0; i < pg.count; ++i)
+    {
+        const uint8_t port = pg.firstPort + i;
+        p[174 + i] = 0x80;                                // PortTypes: outputs DMX data from Art-Net
+        p[178 + i] = 0x08;                                // GoodInput: input disabled
+        p[182 + i] = ((activeMask >> port) & 1) ? 0x80 : 0; // GoodOutputA bit 7: data is being output
+        p[190 + i] = (uint8_t)(portAddress(port) & 0x0F); // SwOut: low nibble of the Port-Address
+        p[213 + i] = 0x80;                                // GoodOutputB bit 7: RDM disabled
     }
 
-    // 21) GoodInput[4] – inputs disabled (bit3=1)
-    for (uint8_t i = 0; i < 4; ++i) {
-      p[178 + i] = (i < portsThis) ? 0x08 : 0x00;
-    }
+    p[194] = 100; // AcnPriority (unused: we don't convert to sACN)
+    p[200] = 0x00; // Style: StNode
 
-    // 22) GoodOutputA[4] – bit7 set once this output has received Art-Net data
-    for (uint8_t i = 0; i < 4; ++i) {
-      p[182 + i] = (i < portsThis && portHadData[portsSent + i]) ? 0x80 : 0x00;
-    }
-
-    // 23) SwIn[4]  – low nibble of input universes (none)
-    for (uint8_t i = 0; i < 4; ++i) p[186 + i] = 0x00;
-
-    // 24) SwOut[4] – low nibble of output universes for this page
-    for (uint8_t i = 0; i < 4; ++i) {
-      if (i < portsThis) {
-        const uint16_t pa = startUniverse + (uint16_t)(portsSent + i) * upo;
-        p[190 + i] = (uint8_t)(pa & 0x0F);
-      } else {
-        p[190 + i] = 0x00;
-      }
-    }
-
-    // 25) AcnPriority (sACN convert; not used) – set minimal sane value
-    p[194] = 0x64; // 100
-
-    // 26) SwMacro, 27) SwRemote – 0
-    p[195] = 0x00;
-    p[196] = 0x00;
-
-    // 28–30) Spare – 0
-    // 31) Style – StNode (0x00)
-    p[200] = 0x00;
-
-    // 32–37) MAC
-    p[201] = mac6[0];
-    p[202] = mac6[1];
-    p[203] = mac6[2];
-    p[204] = mac6[3];
-    p[205] = mac6[4];
-    p[206] = mac6[5];
-
-    // 38) BindIP[4] – root device IP (same as local)
+    // MAC, root device IP and bind index (1 = root; later pages are bound devices of the same node)
+    memcpy(&p[201], mac6, 6);
     p[207] = localIP[0];
     p[208] = localIP[1];
     p[209] = localIP[2];
     p[210] = localIP[3];
-
-    // 39) BindIndex – 1 for root, >1 for subsequent pages
     p[211] = bindIndex;
 
-    // 40) Status2 – set bit3 (15-bit addressing), bit0 web config if you like
-    // bit3=1 -> supports 15-bit port address (Art-Net 3/4)
-    p[212] = 0x08; // conservative: only bit3
+    // Status2: bit 0 = web browser configuration, bit 3 = 15-bit Port-Address.
+    // (bit 1 clear = IP manually configured, bit 2 clear = not DHCP capable.)
+    p[212] = 0x09;
 
-    // 41) GoodOutputB[4] – leave 0
-    // 42) Status3 – leave 0 (failsafe=hold, etc.)
-    // 43–48) DefaultRespUID – 0
-    // 49–51) UserHi/UserLo/RefreshRateHi – 0
-    // 52) RefreshRateLo – 0 (unknown / not stated)
-    // 53) BackgroundQueuePolicy – 0
-    // 54) Filler[10] – 0
+    // RefreshRate: max ArtDmx rate in Hz this node can process (0-44 = plain DMX512 rate)
+    p[226] = (uint8_t)(refreshHz >> 8);
+    p[227] = (uint8_t)(refreshHz & 0xFF);
 
-    // Ship it (unicast to poller).
-    Udp.beginPacket(pollerIP, ARTNET_PORT);
+    Udp.beginPacket(to, ARTNET_PORT);
     Udp.write(p, sizeof(p));
     Udp.endPacket();
-
-    // Debug: dump we what sent (first 224+ bytes is fine)
-    // dumpHex(p, sizeof(p));
-
-    portsSent += portsThis;
-    bindIndex++;
-  }
 }
 
 // ---------- Debug ----------
@@ -390,4 +531,3 @@ void Artnet::printPacketContent()
         Serial.print(F("..."));
     Serial.println();
 }
-

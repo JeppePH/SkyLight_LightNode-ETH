@@ -6,14 +6,6 @@ using namespace qindesign::network;
 static EthernetServer server(80);
 
 // -------------- Helpers ---------------
-// Observe current DIP offset from live values (0..15)
-static int currentDipOffset()
-{
-    int off = (int)staticIP[3] - (int)baseIP[3];
-    if (off < 0)
-        off += 256;
-    return off & 0x0F;
-}
 static IPAddress assignedFromBaseAndOffset(const IPAddress &base, int off)
 {
     IPAddress ip = base;
@@ -65,13 +57,19 @@ static String urlDecode(const String &in)
     return out;
 }
 
-static void send404(EthernetClient &client)
+static void sendHtml(EthernetClient &client, const char *status, const String &body)
 {
-    client.println("HTTP/1.1 404 Not Found");
+    client.print("HTTP/1.1 ");
+    client.println(status);
     client.println("Content-Type: text/html; charset=utf-8");
     client.println("Connection: close");
     client.println();
-    client.println("<!doctype html><html><body><h1>404 Not Found</h1></body></html>");
+    client.print(body);
+}
+
+static void send404(EthernetClient &client)
+{
+    sendHtml(client, "404 Not Found", "<!doctype html><html><body><h1>404 Not Found</h1></body></html>");
 }
 
 static void send204(EthernetClient &client)
@@ -83,7 +81,7 @@ static void send204(EthernetClient &client)
 
 static const char htmlPage[] =
     R"HTML(<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>SkyLED Node Configuration</title>
+<html><head><meta charset="utf-8"><title>%DEVNAME%</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,sans-serif;margin:2rem;max-width:760px}
@@ -94,18 +92,21 @@ static const char htmlPage[] =
  .card{padding:1rem;border:1px solid #ddd;border-radius:.5rem}
  .muted{color:#666;font-size:.95rem;margin:.4rem 0 0}
  .readonly{background:#f7f7f7}
+ .info{background:#eef5ff;border:1px solid #b9d3f5;padding:.7rem 1rem;border-radius:.5rem;margin:1rem 0;line-height:1.5}
+ .warn{background:#fff3cd;border:1px solid #e0c36a;padding:.7rem 1rem;border-radius:.5rem;margin:1rem 0;line-height:1.5}
 </style></head>
 <body>
-<h1>SkyLED Node Configuration</h1>
-
+<h1>%DEVNAME%</h1>
+%BANNER%
 <form action="/submit" method="get" class="card">
   <div class="row">
     <div class="col">
       <label for="ipbase"><b>Base IP (A.B.C.D)</b></label>
-      <input id="ipbase" name="ipbase" value="%IP_BASE%" placeholder="e.g. 2.0.0.80">
+      <input id="ipbase" name="ipbase" value="%IP_BASE%" placeholder="e.g. 2.0.0.100">
 
       <div class="muted">
-        The <b>last octet</b> of the assigned IP is <b>BaseIP.last + DIP(1–4)</b> (offset 0–15).
+        The node's address is <b>Base IP + DIP&nbsp;1&ndash;4</b> on the last octet (offset 0&ndash;15),
+        so the last octet of the base must be 1&ndash;239.
       </div>
       <label for="dipoff">Current DIP offset (read-only)</label>
       <input id="dipoff" class="readonly" value="%DIP_OFFSET%" readonly>
@@ -117,6 +118,7 @@ static const char htmlPage[] =
       <input id="subnet" name="subnet" value="%SUBNET%">
       <label for="gateway">Gateway</label>
       <input id="gateway" name="gateway" value="%GATEWAY%">
+      <div class="muted">0.0.0.0 = no gateway (normal for a closed Art-Net network).</div>
     </div>
 
     <div class="col">
@@ -126,9 +128,10 @@ static const char htmlPage[] =
         <option value="RGB" %RGB_SELECTED%>RGB</option>
         <option value="BRG" %BRG_SELECTED%>BRG</option>
       </select>
+      <div class="muted">Changing the color order restarts the node.</div>
 
       <label for="updateSpeed">Update Speed (Hz)</label>
-      <input type="number" id="updateSpeed" name="updateSpeed" value="%UPDATE_SPEED%">
+      <input type="number" id="updateSpeed" name="updateSpeed" min="1" max="120" value="%UPDATE_SPEED%">
 
       <label for="startuni">First Universe (0 or 1)</label>
       <input type="number" id="startuni" name="startuni" min="0" max="32767" value="%START_UNI%">
@@ -141,21 +144,47 @@ static const char htmlPage[] =
     </div>
   </div>
 
+  <p class="muted">
+    A changed IP / mask / gateway is applied immediately and <b>must be confirmed</b> from the new address
+    within 60&nbsp;s &mdash; otherwise the node reverts to the previous settings by itself.
+  </p>
   <input type="submit" value="Save">
 </form>
 
 </body></html>)HTML";
 
 // ------------- Page builders ---------------
+static String buildBanner()
+{
+    String b;
+    if (netTxnPending())
+    {
+        b += "<div class='warn'><b>Network change pending.</b> You reached the node on its new address, so it works. ";
+        b += "<a href='/confirm'><b>Confirm it now</b></a> &mdash; otherwise it reverts to the previous settings in ";
+        b += String(netTxnSecondsLeft());
+        b += " s.</div>";
+    }
+    b += (configSource == CFG_SAFE_DEFAULTS) ? "<div class='warn'>" : "<div class='info'>";
+    b += "<b>" + deviceName() + "</b> &middot; <a href='http://" + deviceHostname() + ".local/'>" + deviceHostname() + ".local</a>";
+    b += " &middot; MAC " + macToString(mac);
+    b += "<br>Config: " + String(configSourceName());
+    if (configSource == CFG_SAFE_DEFAULTS)
+        b += "<br><b>Saving here overwrites the stored config.</b> Power-cycle without the button to return to it.";
+    b += "<br>Address in use: <b>" + ipToString(Ethernet.localIP()) + "</b> / " + ipToString(Ethernet.subnetMask());
+    b += "</div>";
+    return b;
+}
+
 static void serveConfigPage(EthernetClient &client)
 {
     String s(htmlPage);
 
-    const int dipOff = currentDipOffset();
-    IPAddress assigned = assignedFromBaseAndOffset(baseIP, dipOff);
+    IPAddress assigned = assignedFromBaseAndOffset(baseIP, dipOffset);
 
+    s.replace("%DEVNAME%", deviceName());
+    s.replace("%BANNER%", buildBanner());
     s.replace("%IP_BASE%", ipToString(baseIP));
-    s.replace("%DIP_OFFSET%", String(dipOff));
+    s.replace("%DIP_OFFSET%", String((int)dipOffset));
     s.replace("%IP_ASSIGNED%", ipToString(assigned));
 
     s.replace("%SUBNET%", ipToString(subnetMask));
@@ -167,11 +196,140 @@ static void serveConfigPage(EthernetClient &client)
     s.replace("%RGB_SELECTED%", (colorOrder == "RGB") ? "selected" : "");
     s.replace("%BRG_SELECTED%", (colorOrder == "BRG") ? "selected" : "");
 
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/html; charset=utf-8");
-    client.println("Connection: close");
-    client.println();
-    client.print(s);
+    sendHtml(client, "200 OK", s);
+}
+
+static void sendError(EthernetClient &client, const String &msg)
+{
+    String h = "<!doctype html><html><head><meta charset='utf-8'><title>Not saved</title></head><body>"
+               "<h1>Not saved</h1><p>";
+    h += msg;
+    h += "</p><p>Nothing was changed.</p><p><a href='/'>Back</a></p></body></html>";
+    sendHtml(client, "400 Bad Request", h);
+}
+
+// -------------- /submit ---------------
+static void handleSubmit(EthernetClient &client, const String &query)
+{
+    // Start from the live values; only fields present in the query change.
+    IPAddress nBase = baseIP, nMask = subnetMask, nGw = gateway;
+    String nOrder = colorOrder;
+    long nHz = updateSpeed, nStart = startUniverse;
+    String err;
+
+    int start = 0;
+    const int qlen = (int)query.length();
+    while (start < qlen)
+    {
+        int amp = query.indexOf('&', start);
+        if (amp < 0)
+            amp = qlen;
+        String pair = query.substring(start, amp);
+        int eq = pair.indexOf('=');
+        if (eq > 0)
+        {
+            String key = urlDecode(pair.substring(0, eq));
+            String val = urlDecode(pair.substring(eq + 1));
+
+            if (key == "ipbase")
+            {
+                if (!stringToIP(val, nBase))
+                    err += "Base IP is not a valid address (use four numbers 0-255, e.g. 2.0.0.100). ";
+            }
+            else if (key == "subnet")
+            {
+                if (!stringToIP(val, nMask))
+                    err += "Subnet mask is not a valid address (e.g. 255.0.0.0). ";
+            }
+            else if (key == "gateway")
+            {
+                val.trim();
+                if (val.length() == 0)
+                    nGw = IPAddress(0, 0, 0, 0);
+                else if (!stringToIP(val, nGw))
+                    err += "Gateway is not a valid address (use 0.0.0.0 for none). ";
+            }
+            else if (key == "colororder")
+            {
+                nOrder = val;
+            }
+            else if (key == "updateSpeed")
+            {
+                nHz = val.toInt();
+            }
+            else if (key == "startuni")
+            {
+                nStart = val.toInt();
+            }
+        }
+        start = amp + 1;
+    }
+
+    const char *why = nullptr;
+    if (err.length() == 0)
+    {
+        if (!validateNetwork(nBase, nMask, nGw, &why))
+            err = why;
+        else if (!validateRuntime(nOrder, nHz, nStart, &why))
+            err = why;
+    }
+    if (err.length() > 0)
+    {
+        Serial.print("[Web] rejected: ");
+        Serial.println(err);
+        sendError(client, err);
+        return;
+    }
+
+    const bool netChanged = (nBase != baseIP) || (nMask != subnetMask) || (nGw != gateway);
+    const bool orderChanged = (nOrder != colorOrder);
+    const bool runtimeChanged = ((uint16_t)nHz != updateSpeed) || ((uint16_t)nStart != startUniverse);
+
+    colorOrder = nOrder;
+    updateSpeed = (uint16_t)nHz;
+    startUniverse = (uint16_t)nStart;
+    if (netChanged)
+        netTxnBegin(nBase, nMask, nGw); // applied live by the main loop; persisted only once confirmed
+    configSave();                       // runtime fields now; network fields only if/when confirmed
+    if (runtimeChanged)
+        gRuntimeApplyRequested = true;
+    if (orderChanged)
+        gRestartRequested = true;
+
+    const IPAddress predicted = assignedFromBaseAndOffset(baseIP, dipOffset);
+
+    String target = "/";
+    int waitMs = 1500;
+    if (netChanged)
+    {
+        target = "http://" + ipToString(predicted) + "/confirm";
+        waitMs = 4000;
+    }
+    else if (orderChanged)
+    {
+        waitMs = 8000;
+    }
+
+    String h = "<!doctype html><html><head><meta charset='utf-8'><title>Saved</title>";
+    h += "<script>setTimeout(function(){location.href='" + target + "';}," + String(waitMs) + ");</script></head><body>";
+    h += "<h1>Settings saved</h1>";
+    if (netChanged)
+    {
+        h += "<p>The node is moving to <b>" + ipToString(predicted) + "</b> (mask " + ipToString(nMask) + "). ";
+        h += "This page opens the new address in a few seconds and confirms it.</p>";
+        h += "<p><b>If the new address can't be reached within 60&nbsp;s, the node automatically reverts to its previous "
+             "network settings.</b> Make sure this computer is on the new subnet.</p>";
+    }
+    if (orderChanged)
+        h += "<p>The color order change restarts the node.</p>";
+    if (!netChanged && !orderChanged)
+        h += "<p>Applied.</p>";
+    h += "</body></html>";
+    sendHtml(client, "200 OK", h);
+    client.flush();
+
+    if (netChanged)
+        gNetApplyRequested = true; // main loop re-addresses ~300 ms from now, after the response is out
 }
 
 // -------------- HTTP routing ---------------
@@ -246,81 +404,21 @@ void handleWebServer()
     }
     else if (pathname == "/submit")
     {
-        int dipOff = currentDipOffset(); // observed 0..15
+        handleSubmit(client, query);
+    }
+    else if (pathname == "/confirm")
+    {
+        // Reaching this page from the NEW address proves the new network settings work.
+        const bool wasPending = netTxnPending();
+        if (wasPending)
+            netTxnConfirm();
 
-        int start = 0;
-        while (start < query.length())
-        {
-            int amp = query.indexOf('&', start);
-            if (amp < 0)
-                amp = query.length();
-            String pair = query.substring(start, amp);
-            int eq = pair.indexOf('=');
-            if (eq > 0)
-            {
-                String key = urlDecode(pair.substring(0, eq));
-                String val = urlDecode(pair.substring(eq + 1));
-
-                if (key == "ipbase")
-                {
-                    IPAddress tmp;
-                    if (stringToIP(val, tmp))
-                    {
-                        baseIP = tmp; // <-- persist this
-                        // Preview new assigned (live staticIP will be recomputed on reboot/DIP apply)
-                        staticIP = assignedFromBaseAndOffset(baseIP, dipOff);
-                    }
-                }
-                else if (key == "subnet")
-                {
-                    stringToIP(val, subnetMask);
-                }
-                else if (key == "gateway")
-                {
-                    stringToIP(val, gateway);
-                }
-                else if (key == "colororder")
-                {
-                    colorOrder = val;
-                }
-                else if (key == "updateSpeed")
-                {
-                    updateSpeed = (uint16_t)val.toInt();
-                }
-                else if (key == "startuni")
-                {
-                    long u = val.toInt();
-                    if (u < 0) u = 0;
-                    if (u > 32767) u = 32767;
-                    startUniverse = (uint16_t)u;
-                }
-            }
-            start = amp + 1;
-        }
-
-        saveSettingsToSD();
-
-        IPAddress predicted = assignedFromBaseAndOffset(baseIP, dipOff);
-
-        client.println("HTTP/1.1 200 OK");
-        client.println("Content-Type: text/html; charset=utf-8");
-        client.println("Connection: close");
-        client.println();
-        client.print("<!doctype html><html><head><meta charset='utf-8'><title>Settings Updated</title>");
-        client.print("<script>setTimeout(function(){location.href='http://");
-        client.print(ipToString(predicted));
-        client.print("/';},15000);</script></head><body>");
-        client.print("<h1>Settings Updated</h1>");
-        client.print("<p><b>Base IP:</b> ");
-        client.print(ipToString(baseIP));
-        client.print("<br><b>DIP offset:</b> ");
-        client.print(String(dipOff));
-        client.print("<br><b>Assigned IP:</b> ");
-        client.print(ipToString(predicted));
-        client.print("</p><p>Rebooting… You will be redirected automatically.</p></body></html>");
-
-        delay(1000);
-        SCB_AIRCR = 0x05FA0004; // Reboot
+        String h = "<!doctype html><html><head><meta charset='utf-8'><title>Confirmed</title>"
+                   "<script>setTimeout(function(){location.href='/';},2000);</script></head><body>";
+        h += wasPending ? "<h1>Network change confirmed</h1><p>The new settings are now saved.</p>"
+                        : "<h1>Nothing to confirm</h1><p>No network change is pending.</p>";
+        h += "</body></html>";
+        sendHtml(client, "200 OK", h);
     }
     else if (pathname == "/favicon.ico")
     {

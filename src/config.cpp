@@ -1,175 +1,477 @@
 #include "config.h"
+#include "netvalidate.h"
+#include <EEPROM.h>
 
-// Define configuration variables
-IPAddress baseIP(192, 168, 6, 100);
-IPAddress subnetMask(255, 255, 255, 0);
-IPAddress gateway(192, 168, 6, 1);
-IPAddress broadcastIP(192, 168, 6, 255);
-IPAddress staticIP = baseIP; // Default to baseIP
+// =======================================================
+//  Live configuration + FACTORY DEFAULTS
+//
+//  The factory defaults are "the standard IP": a node with nothing saved, in SAFE mode,
+//  or after a FACTORY reset comes up at   2.0.0.100 + DIP offset   mask 255.0.0.0,
+//  no gateway (Art-Net's classic 2.x.x.x network). Ten fresh nodes in a rack therefore get
+//  ten different addresses (2.0.0.100 .. 2.0.0.115) from their DIP switches.
+// =======================================================
+IPAddress baseIP(2, 0, 0, 100);
+IPAddress subnetMask(255, 0, 0, 0);
+IPAddress gateway(0, 0, 0, 0);
+IPAddress staticIP = baseIP;
+uint8_t dipOffset = 0;
 String colorOrder = "GRB";
-uint16_t updateSpeed = 60; // Hz
-uint16_t startUniverse = 0; // base Art-Net universe for OUT0 (per-node offset)
+uint16_t updateSpeed = 60;   // Hz
+uint16_t startUniverse = 0;  // base Art-Net universe for OUT0
+uint8_t mac[6] = {0x04, 0xE9, 0xE5, 0x00, 0x00, 0x01}; // replaced by initDeviceMAC()
 
-uint8_t mac[6] = { 0x04, 0xE9, 0xE5, 0x00, 0x00, 0x01 };  // Define mac here
+ConfigSource configSource = CFG_FACTORY_DEFAULTS;
+volatile bool gNetApplyRequested = false;
+volatile bool gRuntimeApplyRequested = false;
+volatile bool gRestartRequested = false;
 
-void saveSettingsToSD()
+static bool sdPresent = false;
+void configSetSdPresent(bool present) { sdPresent = present; }
+
+void configSetDefaults()
 {
-    File file = SD.open("config.txt", FILE_WRITE);
-    if (file) {
-        // Key/value format — clear file first
-        file.seek(0);
-        file.truncate();
-
-        file.print("BASE=");    file.println(ipToString(baseIP));
-        file.print("SUBNET=");  file.println(ipToString(subnetMask));
-        file.print("GATEWAY="); file.println(ipToString(gateway));
-        file.print("ORDER=");   file.println(colorOrder);
-        file.print("HZ=");      file.println(updateSpeed);
-        file.print("STARTUNI=");file.println(startUniverse);
-        file.print("MAC=");     file.println(macToString(mac));
-
-        file.close();
-        Serial.println("Settings saved to SD card.");
-    } else {
-        Serial.println("Failed to open config.txt for writing.");
-    }
+    baseIP = IPAddress(2, 0, 0, 100);
+    subnetMask = IPAddress(255, 0, 0, 0);
+    gateway = IPAddress(0, 0, 0, 0);
+    colorOrder = "GRB";
+    updateSpeed = 60;
+    startUniverse = 0;
+    configSource = CFG_FACTORY_DEFAULTS;
 }
 
-static bool parseKVLine(const String &line, String &key, String &val) {
-    int eq = line.indexOf('=');
-    if (eq <= 0) return false;
-    key = line.substring(0, eq); key.trim();
-    val = line.substring(eq + 1); val.trim();
+const char *configSourceName()
+{
+    switch (configSource)
+    {
+    case CFG_FACTORY_DEFAULTS:
+        return "factory defaults (nothing saved yet)";
+    case CFG_FLASH:
+        return "saved in internal flash";
+    case CFG_SD_IMPORT:
+        return "imported from SD, now stored in flash";
+    case CFG_SAFE_DEFAULTS:
+        return "SAFE MODE - defaults forced, saved config untouched";
+    }
+    return "unknown";
+}
+
+// =======================================================
+//  Validation
+// =======================================================
+static uint32_t toU32(const IPAddress &ip)
+{
+    IPAddress t = ip;
+    return netv::ip4(t[0], t[1], t[2], t[3]);
+}
+
+bool validateNetwork(const IPAddress &base, const IPAddress &mask, const IPAddress &gw, const char **why)
+{
+    const netv::Err e = netv::validate(toU32(base), toU32(mask), toU32(gw));
+    if (e != netv::NE_OK)
+    {
+        if (why)
+            *why = netv::errText(e);
+        return false;
+    }
     return true;
 }
 
-void loadSettingsFromSD()
+bool validateRuntime(const String &order, long hz, long startUni, const char **why)
 {
-    File file = SD.open("config.txt");
-    if (!file) {
-        Serial.println("No config.txt found on SD card. Using default settings.");
+    const char *msg = nullptr;
+    if (!(order == "GRB" || order == "RGB" || order == "BRG"))
+        msg = "Color order must be GRB, RGB or BRG.";
+    else if (hz < 1 || hz > 120)
+        msg = "Update speed must be 1-120 Hz.";
+    else if (startUni < 0 || startUni > 32767)
+        msg = "First universe must be 0-32767.";
+    if (msg)
+    {
+        if (why)
+            *why = msg;
+        return false;
+    }
+    return true;
+}
+
+// =======================================================
+//  Commit-confirm transaction for network changes
+// =======================================================
+static bool sTxnPending = false;
+static IPAddress sPrevBase, sPrevMask, sPrevGw;
+static uint32_t sTxnDeadline = 0;
+
+void netTxnBegin(const IPAddress &base, const IPAddress &mask, const IPAddress &gw)
+{
+    if (!sTxnPending) // keep the ORIGINAL known-good config if a second change arrives before confirm
+    {
+        sPrevBase = baseIP;
+        sPrevMask = subnetMask;
+        sPrevGw = gateway;
+        sTxnPending = true;
+    }
+    baseIP = base;
+    subnetMask = mask;
+    gateway = gw;
+    sTxnDeadline = millis() + kNetConfirmMs;
+}
+
+bool netTxnPending() { return sTxnPending; }
+
+bool netTxnExpired()
+{
+    return sTxnPending && (int32_t)(millis() - sTxnDeadline) >= 0;
+}
+
+uint32_t netTxnSecondsLeft()
+{
+    if (!sTxnPending)
+        return 0;
+    const int32_t left = (int32_t)(sTxnDeadline - millis());
+    return left > 0 ? (uint32_t)((left + 999) / 1000) : 0;
+}
+
+bool netTxnConfirm()
+{
+    if (!sTxnPending)
+        return false;
+    sTxnPending = false;
+    configSave(); // now the new network settings become the saved ones
+    return true;
+}
+
+void netTxnRollback()
+{
+    if (!sTxnPending)
         return;
+    baseIP = sPrevBase;
+    subnetMask = sPrevMask;
+    gateway = sPrevGw;
+    sTxnPending = false;
+}
+
+// The network values that are safe to persist: while a change is unconfirmed, the previous ones.
+static void effectiveNetwork(IPAddress &b, IPAddress &m, IPAddress &g)
+{
+    b = sTxnPending ? sPrevBase : baseIP;
+    m = sTxnPending ? sPrevMask : subnetMask;
+    g = sTxnPending ? sPrevGw : gateway;
+}
+
+// =======================================================
+//  Strict string <-> IP
+// =======================================================
+String ipToString(IPAddress ip)
+{
+    return String(ip[0]) + "." + String(ip[1]) + "." + String(ip[2]) + "." + String(ip[3]);
+}
+
+bool stringToIP(String str, IPAddress &ip)
+{
+    str.trim();
+    int parts[4];
+    int count = 0;
+    int val = -1;
+    int digits = 0;
+    for (unsigned i = 0; i <= str.length(); ++i)
+    {
+        const char c = (i < str.length()) ? str[i] : '.'; // '.' sentinel flushes the last octet
+        if (c >= '0' && c <= '9')
+        {
+            if (++digits > 3)
+                return false;
+            val = (val < 0 ? 0 : val) * 10 + (c - '0');
+            if (val > 255)
+                return false;
+        }
+        else if (c == '.')
+        {
+            if (digits == 0 || count > 3)
+                return false;
+            parts[count++] = val;
+            val = -1;
+            digits = 0;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    if (count != 4)
+        return false;
+    ip = IPAddress(parts[0], parts[1], parts[2], parts[3]);
+    return true;
+}
+
+// =======================================================
+//  Internal-flash store (Teensy EEPROM emulation) - AUTHORITATIVE
+//
+//  Two independent CRC-protected blocks, so a factory reset can wipe the settings
+//  without ever touching the node's identity (generated MAC):
+//     [0   ] CfgBlob  network + runtime settings
+//     [64  ] IdBlob   MAC (only used when the chip has no fuse MAC)
+// =======================================================
+static const uint32_t kCfgMagic = 0x53434647; // "SCFG"
+static const uint16_t kCfgVersion = 1;
+static const int kCfgAddr = 0;
+static const uint32_t kIdMagic = 0x534B4944; // "SKID"
+static const int kIdAddr = 64;
+
+struct __attribute__((packed)) CfgBlob
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t length;
+    uint8_t base[4];
+    uint8_t mask[4];
+    uint8_t gw[4];
+    uint16_t hz;
+    uint16_t startUni;
+    char order[4];
+    uint32_t crc; // over everything above
+};
+
+struct __attribute__((packed)) IdBlob
+{
+    uint32_t magic;
+    uint8_t mac[6];
+    uint16_t pad;
+    uint32_t crc;
+};
+
+static uint32_t crc32(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = 0xFFFFFFFFu;
+    while (len--)
+    {
+        c ^= *p++;
+        for (int k = 0; k < 8; ++k)
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
+    }
+    return ~c;
+}
+
+static void fillBlob(CfgBlob &b)
+{
+    IPAddress base, mask, gw;
+    effectiveNetwork(base, mask, gw);
+
+    memset(&b, 0, sizeof(b));
+    b.magic = kCfgMagic;
+    b.version = kCfgVersion;
+    b.length = sizeof(CfgBlob);
+    for (int i = 0; i < 4; ++i)
+    {
+        b.base[i] = base[i];
+        b.mask[i] = mask[i];
+        b.gw[i] = gw[i];
+    }
+    b.hz = updateSpeed;
+    b.startUni = startUniverse;
+    strncpy(b.order, colorOrder.c_str(), sizeof(b.order) - 1);
+    b.crc = crc32(&b, sizeof(b) - sizeof(b.crc));
+}
+
+bool configLoadFlash()
+{
+    CfgBlob b;
+    EEPROM.get(kCfgAddr, b);
+    if (b.magic != kCfgMagic || b.version != kCfgVersion || b.length != sizeof(CfgBlob))
+        return false; // blank or foreign
+    if (crc32(&b, sizeof(b) - sizeof(b.crc)) != b.crc)
+    {
+        Serial.println("[Config] flash config CRC mismatch - ignoring it");
+        return false;
     }
 
-    // Defaults before load (in case some keys are missing)
-    IPAddress newBase = baseIP;
-    IPAddress newSub  = subnetMask;
-    IPAddress newGw   = gateway;
-    String    newOrd  = colorOrder;
-    uint16_t  newHz   = updateSpeed;
-    uint16_t  newStartUni = startUniverse;
+    b.order[sizeof(b.order) - 1] = '\0';
+    const IPAddress nBase(b.base[0], b.base[1], b.base[2], b.base[3]);
+    const IPAddress nMask(b.mask[0], b.mask[1], b.mask[2], b.mask[3]);
+    const IPAddress nGw(b.gw[0], b.gw[1], b.gw[2], b.gw[3]);
+    const String nOrder(b.order);
 
-    bool sawKV = false;
+    const char *why = nullptr;
+    if (!validateNetwork(nBase, nMask, nGw, &why) || !validateRuntime(nOrder, b.hz, b.startUni, &why))
+    {
+        Serial.printf("[Config] flash config rejected: %s\n", why ? why : "invalid");
+        return false;
+    }
+
+    baseIP = nBase;
+    subnetMask = nMask;
+    gateway = nGw;
+    colorOrder = nOrder;
+    updateSpeed = b.hz;
+    startUniverse = b.startUni;
+    configSource = CFG_FLASH;
+    return true;
+}
+
+// Optional mirror/export to SD so settings can be copied to other nodes. Never read at
+// boot while flash holds a valid config; never contains the MAC (would clone identities).
+static void saveSettingsToSD()
+{
+    if (!sdPresent)
+        return;
+    IPAddress base, mask, gw;
+    effectiveNetwork(base, mask, gw);
+
+    File file = SD.open("config.txt", FILE_WRITE);
+    if (!file)
+    {
+        Serial.println("[Config] SD mirror: could not open config.txt for writing.");
+        return;
+    }
+    file.seek(0);
+    file.truncate();
+    file.print("BASE=");     file.println(ipToString(base));
+    file.print("SUBNET=");   file.println(ipToString(mask));
+    file.print("GATEWAY=");  file.println(ipToString(gw));
+    file.print("ORDER=");    file.println(colorOrder);
+    file.print("HZ=");       file.println(updateSpeed);
+    file.print("STARTUNI="); file.println(startUniverse);
+    file.close();
+}
+
+bool configSave()
+{
+    CfgBlob b;
+    fillBlob(b);
+    EEPROM.put(kCfgAddr, b); // writes only the bytes that changed
+
+    CfgBlob rb;
+    EEPROM.get(kCfgAddr, rb);
+    const bool ok = (memcmp(&rb, &b, sizeof(b)) == 0);
+    if (ok)
+    {
+        configSource = CFG_FLASH;
+        Serial.println("[Config] saved to internal flash.");
+    }
+    else
+    {
+        Serial.println("[Config] ERROR: flash write verify failed!");
+    }
+    saveSettingsToSD();
+    return ok;
+}
+
+void configEraseSaved()
+{
+    CfgBlob blank;
+    memset(&blank, 0xFF, sizeof(blank));
+    EEPROM.put(kCfgAddr, blank);
+    if (sdPresent && SD.exists("config.txt"))
+        SD.remove("config.txt"); // otherwise the next boot would re-import it
+    Serial.println("[Config] saved config erased (MAC identity kept).");
+}
+
+// One-time import of an exported / legacy config.txt (used only while flash is empty).
+bool configImportFromSD()
+{
+    if (!sdPresent)
+        return false;
+    File file = SD.open("config.txt");
+    if (!file)
+        return false;
+
+    IPAddress nBase = baseIP, nSub = subnetMask, nGw = gateway;
+    String nOrd = colorOrder;
+    long nHz = updateSpeed, nStart = startUniverse;
+
     int legacyIdx = 0;
-    while (file.available()) {
+    while (file.available())
+    {
         String line = file.readStringUntil('\n');
         line.trim();
-        if (!line.length()) continue;
+        if (!line.length())
+            continue;
 
-        String k,v;
-        if (parseKVLine(line, k, v)) {
-            sawKV = true;
-            if      (k == "BASE")    { stringToIP(v, newBase); }
-            else if (k == "SUBNET")  { stringToIP(v, newSub); }
-            else if (k == "GATEWAY") { stringToIP(v, newGw); }
-            else if (k == "ORDER")   { newOrd  = v; }
-            else if (k == "HZ")      { newHz   = (uint16_t)v.toInt(); }
-            else if (k == "STARTUNI"){ newStartUni = (uint16_t)v.toInt(); }
-            else if (k == "MAC")     { parseMAC(v, mac); }
-            // ignore unknown keys
-        } else {
-            // ---- Backward compat (old format: first 6 lines) ----
-            // 1: staticIP (we used to store this; treat it as BASE going forward)
-            // 2: subnet, 3: gateway, 4: ledType, 5: colorOrder, 6: updateSpeed
-            // We’ll read them once in order if present.
-            switch (legacyIdx) {
-                case 0: stringToIP(line, newBase); break;
-                case 1: stringToIP(line, newSub);  break;
-                case 2: stringToIP(line, newGw);   break;
-                case 3: /* was ledType (removed); keep index for legacy order */ break;
-                case 4: newOrd  = line;            break;
-                case 5: newHz   = line.toInt();    break;
-                default: break;
+        const int eq = line.indexOf('=');
+        if (eq > 0)
+        {
+            String k = line.substring(0, eq);
+            String v = line.substring(eq + 1);
+            k.trim();
+            v.trim();
+            if (k == "BASE")           stringToIP(v, nBase);
+            else if (k == "SUBNET")    stringToIP(v, nSub);
+            else if (k == "GATEWAY")   stringToIP(v, nGw);
+            else if (k == "ORDER")     nOrd = v;
+            else if (k == "HZ")        nHz = v.toInt();
+            else if (k == "STARTUNI")  nStart = v.toInt();
+            // MAC / LEDTYPE / unknown keys are deliberately ignored
+        }
+        else
+        {
+            // Oldest format: bare lines = ip, subnet, gateway, ledType, colorOrder, hz
+            switch (legacyIdx)
+            {
+            case 0: stringToIP(line, nBase); break;
+            case 1: stringToIP(line, nSub);  break;
+            case 2: stringToIP(line, nGw);   break;
+            case 3: break; // ledType (removed)
+            case 4: nOrd = line; break;
+            case 5: nHz = line.toInt(); break;
+            default: break;
             }
             legacyIdx++;
         }
     }
     file.close();
 
-    baseIP     = newBase;
-    subnetMask = newSub;
-    gateway    = newGw;
-    colorOrder = newOrd;
-    updateSpeed= newHz;
-    startUniverse = newStartUni;
-
-    Serial.println(sawKV ? "Settings (KV) loaded from SD."
-                         : "Settings (legacy) loaded from SD.");
-}
-
-String ipToString(IPAddress ip)
-{
-    return String(ip[0]) + "." +
-           String(ip[1]) + "." +
-           String(ip[2]) + "." +
-           String(ip[3]);
-}
-
-bool stringToIP(String str, IPAddress &ip)
-{
-    int parts[4];
-    int part = 0;
-    int start = 0;
-    for (int i = 0; i <= str.length(); i++)
+    const char *why = nullptr;
+    if (!validateNetwork(nBase, nSub, nGw, &why) || !validateRuntime(nOrd, nHz, nStart, &why))
     {
-        if (str.charAt(i) == '.' || i == str.length())
-        {
-            String sub = str.substring(start, i);
-            parts[part++] = sub.toInt();
-            start = i + 1;
-            if (part > 3)
-                break;
-        }
-    }
-    if (part != 4)
+        Serial.printf("[Config] SD config.txt rejected: %s\n", why ? why : "invalid");
         return false;
+    }
 
-    ip = IPAddress(parts[0], parts[1], parts[2], parts[3]);
+    baseIP = nBase;
+    subnetMask = nSub;
+    gateway = nGw;
+    colorOrder = nOrd;
+    updateSpeed = (uint16_t)nHz;
+    startUniverse = (uint16_t)nStart;
+    configSource = CFG_SD_IMPORT;
     return true;
 }
 
 // =======================================================
-//  Unique MAC address management
+//  Unique MAC address + identity
 // =======================================================
-
-// --- Helper functions ---
-static bool isAll(const uint8_t *p, uint8_t v, size_t n) {
+static bool isAll(const uint8_t *p, uint8_t v, size_t n)
+{
     for (size_t i = 0; i < n; ++i)
-        if (p[i] != v) return false;
+        if (p[i] != v)
+            return false;
     return true;
 }
 
-String macToString(const uint8_t m[6]) {
+String macToString(const uint8_t m[6])
+{
     char buf[18];
-    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
-             m[0], m[1], m[2], m[3], m[4], m[5]);
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
     return String(buf);
 }
 
-bool parseMAC(const String &s, uint8_t out[6]) {
+bool parseMAC(const String &s, uint8_t out[6])
+{
     unsigned int b[6];
-    if (sscanf(s.c_str(), "%2x:%2x:%2x:%2x:%2x:%2x",
-               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-        for (int i = 0; i < 6; ++i) out[i] = (uint8_t)b[i];
+    if (sscanf(s.c_str(), "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6)
+    {
+        for (int i = 0; i < 6; ++i)
+            out[i] = (uint8_t)b[i];
         return true;
     }
     return false;
 }
 
-// --- Read Teensy 4.x fuse MAC (IMXRT OCOTP) ---
-static bool readFuseMAC(uint8_t out[6]) {
-    const uint32_t mac1 = *(volatile const uint32_t*)0x401F4410; // high 16 bits + OUI
-    const uint32_t mac0 = *(volatile const uint32_t*)0x401F4414; // low 32 bits
+// Teensy 4.x fuse MAC (IMXRT OCOTP) - present on every Teensy 4.1
+static bool readFuseMAC(uint8_t out[6])
+{
+    const uint32_t mac1 = *(volatile const uint32_t *)0x401F4410; // high 16 bits + OUI
+    const uint32_t mac0 = *(volatile const uint32_t *)0x401F4414; // low 32 bits
 
     out[0] = (mac1 >> 8) & 0xFF;
     out[1] = mac1 & 0xFF;
@@ -179,22 +481,47 @@ static bool readFuseMAC(uint8_t out[6]) {
     out[5] = mac0 & 0xFF;
 
     if (isAll(out, 0x00, 6) || isAll(out, 0xFF, 6))
-        return false;  // unprogrammed
-
-    out[0] &= 0xFE;    // ensure unicast
+        return false; // unprogrammed
+    out[0] &= 0xFE;   // ensure unicast
     return true;
 }
 
-// --- Read "MAC=" line from config.txt ---
-static bool loadPersistedMAC(uint8_t out[6]) {
+static bool loadIdMac(uint8_t out[6])
+{
+    IdBlob b;
+    EEPROM.get(kIdAddr, b);
+    if (b.magic != kIdMagic || crc32(&b, sizeof(b) - sizeof(b.crc)) != b.crc)
+        return false;
+    memcpy(out, b.mac, 6);
+    return true;
+}
+
+static void saveIdMac(const uint8_t m[6])
+{
+    IdBlob b;
+    memset(&b, 0, sizeof(b));
+    b.magic = kIdMagic;
+    memcpy(b.mac, m, 6);
+    b.crc = crc32(&b, sizeof(b) - sizeof(b.crc));
+    EEPROM.put(kIdAddr, b);
+}
+
+// Pre-flash firmware stored a generated MAC as "MAC=" in SD config.txt - migrate it once.
+static bool loadLegacySdMac(uint8_t out[6])
+{
+    if (!sdPresent)
+        return false;
     File f = SD.open("config.txt");
-    if (!f) return false;
+    if (!f)
+        return false;
     bool ok = false;
-    while (f.available()) {
-        String line = f.readStringUntil('\n'); line.trim();
-        if (line.startsWith("MAC=")) {
-            String val = line.substring(4);
-            ok = parseMAC(val, out);
+    while (f.available())
+    {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.startsWith("MAC="))
+        {
+            ok = parseMAC(line.substring(4), out);
             break;
         }
     }
@@ -202,75 +529,60 @@ static bool loadPersistedMAC(uint8_t out[6]) {
     return ok;
 }
 
-// --- Write or replace MAC= line in config.txt ---
-static void persistMAC(const uint8_t m[6]) {
-    String lines;
-    if (SD.exists("config.txt")) {
-        File r = SD.open("config.txt");
-        while (r && r.available()) lines += r.readStringUntil('\n');
-        if (r) r.close();
-    }
-
-    // Remove existing MAC= lines
-    String outText;
-    int start = 0;
-    while (start < lines.length()) {
-        int nl = lines.indexOf('\n', start);
-        if (nl < 0) nl = lines.length();
-        String L = lines.substring(start, nl); L.trim();
-        if (!L.startsWith("MAC=")) {
-            outText += L; outText += "\n";
-        }
-        start = nl + 1;
-    }
-    outText += "MAC=" + macToString(m) + "\n";
-
-    File t = SD.open("config.tmp", FILE_WRITE);
-    if (t) {
-        t.print(outText);
-        t.flush();
-        t.close();
-        SD.remove("config.txt");
-        SD.rename("config.tmp", "config.txt");
-    }
-}
-
-// --- Generate a new locally-administered address ---
-static void generateLocalMAC(uint8_t out[6]) {
-    // 0x02 → Locally-administered, unicast
+// Locally-administered, unicast
+static void generateLocalMAC(uint8_t out[6])
+{
     out[0] = 0x02;
     out[1] = 0xDE;
     out[2] = 0x5B;
-    uint32_t salt = millis() ^ ((uint32_t)baseIP[3] << 8);
+    const uint32_t salt = micros() ^ (millis() << 7) ^ ((uint32_t)baseIP[3] << 8);
     out[3] = (salt >> 16) & 0xFF;
     out[4] = (salt >> 8) & 0xFF;
     out[5] = salt & 0xFF;
 }
 
-// --- Main initializer ---
-void initDeviceMAC() {
+void initDeviceMAC()
+{
     uint8_t temp[6];
 
-    // 1) Try fuse MAC
-    if (readFuseMAC(temp)) {
+    if (readFuseMAC(temp)) // 1) chip fuse MAC (normal case)
+    {
         memcpy(mac, temp, 6);
         Serial.print("Using fuse MAC: ");
-        Serial.println(macToString(mac));
-        return;
     }
-
-    // 2) Try persisted MAC
-    if (loadPersistedMAC(temp)) {
+    else if (loadIdMac(temp)) // 2) MAC generated earlier, stored in flash
+    {
         memcpy(mac, temp, 6);
-        Serial.print("Using persisted MAC: ");
-        Serial.println(macToString(mac));
-        return;
+        Serial.print("Using flash-stored MAC: ");
     }
-
-    // 3) Generate new one and persist
-    generateLocalMAC(temp);
-    memcpy(mac, temp, 6);
-    persistMAC(mac);
-    Serial.print("Generated & persisted new MAC: ");
+    else if (loadLegacySdMac(temp)) // 3) migrate an old SD-stored MAC into flash
+    {
+        memcpy(mac, temp, 6);
+        saveIdMac(mac);
+        Serial.print("Migrated SD MAC to flash: ");
+    }
+    else // 4) generate + persist
+    {
+        generateLocalMAC(temp);
+        memcpy(mac, temp, 6);
+        saveIdMac(mac);
+        Serial.print("Generated & stored new MAC: ");
+    }
     Serial.println(macToString(mac));
+}
+
+String deviceId()
+{
+    char b[5];
+    snprintf(b, sizeof(b), "%02X%02X", mac[4], mac[5]);
+    return String(b);
+}
+
+String deviceName() { return "SkyLED-" + deviceId(); }
+
+String deviceHostname()
+{
+    String h = "skyled-" + deviceId();
+    h.toLowerCase();
+    return h;
 }

@@ -18,6 +18,15 @@ using namespace qindesign::network;
 // "Art-Net\0" (8 bytes)
 static const char ART_NET_ID[8] = "Art-Net";
 
+// Node firmware revision reported in ArtPollReply (higher = newer; controllers only use it
+// to decide whether a firmware update should proceed).
+constexpr uint8_t kArtFwVersionHi = 1;
+constexpr uint8_t kArtFwVersionLo = 0;
+
+// ArtPollReply NodeReport codes (Art-Net 4, Table 3) used by this node
+constexpr uint16_t RC_POWER_OK    = 0x0001; // Power on tests successful / running normally
+constexpr uint16_t RC_FACTORY_RES = 0x0010; // Factory reset has occurred
+
 // ---------- Callbacks ----------
 typedef void (*ArtDmxCallback)(uint16_t universe, uint16_t length, uint8_t sequence,
                                uint8_t *data, IPAddress remoteIP);
@@ -34,14 +43,6 @@ public:
   // Stop listening (call before re-initializing to avoid socket leak)
   void stop();
 
-  // Optional legacy helper: also configure a static IP (not recommended)
-  void begin(uint8_t mac[], uint8_t ip[]);
-
-  // Network helpers
-  void setBroadcastAuto(IPAddress ip, IPAddress subnet);
-  void setBroadcast(IPAddress bc);
-  void setBroadcast(uint8_t bc[4]);
-
   // Identity / discovery (names shown in controllers)
   void setShortName(const char *s);  // up to 17 chars
   void setLongName (const char *s);  // up to 63 chars
@@ -51,6 +52,23 @@ public:
   // - universesPerOutput: UPO >=1 (default 1). OUTi handles [base + i*UPO .. base + i*UPO + UPO-1]
   void setStartUniverse(uint16_t u);
   void setUniversesPerOutput(uint8_t n);
+
+  // Maximum frame rate the node can process (Hz), advertised as RefreshRate.
+  void setRefreshRate(uint16_t hz);
+
+  // NodeReport text: reported as "#cccc [nnnn] text" (cccc = code in hex, nnnn = reply counter).
+  void setNodeReport(uint16_t code, const char *text);
+
+  // Indicators in Locate / Identify mode (Status1 bits 7-6 = 01) instead of Normal (11).
+  void setLocate(bool on);
+  bool locate() const { return locateMode; }
+
+  // Tell every controller that asked for "reply on change" that something changed.
+  // (Coalesced: at most one burst of replies per kMinChangeIntervalMs.)
+  void notifyChanged();
+
+  // Call every loop(): sends the randomly delayed replies to ArtPolls and the on-change replies.
+  void service();
 
   // Process incoming Art-Net packet. Returns opcode or 0 if none.
   uint16_t read();
@@ -64,11 +82,34 @@ public:
   inline void setArtSyncCallback(ArtSyncCallback cb) { artSyncCallback = cb; }
 
 private:
+  static constexpr uint8_t  kNumPhysicalOutputs   = 8;     // always advertise 8 ports
+  static constexpr uint8_t  kPortsPerPage         = 4;     // ArtPollReply carries max 4 ports
+  static constexpr uint8_t  kMaxSubscribers       = 4;     // controllers asking for on-change replies
+  static constexpr uint8_t  kMaxPending           = 4;     // delayed poll replies in flight
+  static constexpr uint32_t kMaxReplyDelayMs      = 1000;  // spec: random delay of up to 1 s
+  static constexpr uint32_t kSubscriberTimeoutMs  = 15000; // controllers poll every 2.5-3 s
+  static constexpr uint32_t kActivityTimeoutMs    = 3000;  // "data is being output" hold time
+  static constexpr uint32_t kMinChangeIntervalMs  = 250;   // coalesce on-change replies
+
+  // One ArtPollReply carries up to 4 ports that share Net + Sub-Net (they only have the
+  // low nibble of their universe each), so a page may not straddle a 16-universe boundary.
+  struct Page { uint8_t firstPort; uint8_t count; };
+
+  struct PendingReply {
+    bool      used = false;
+    IPAddress to;
+    uint32_t  dueMs = 0;
+    bool      targeted = false;
+    uint16_t  bottom = 0, top = 0;
+  };
+  struct Subscriber {
+    bool      used = false;
+    IPAddress ip;
+    uint32_t  lastPollMs = 0;
+  };
+
   // UDP socket
   EthernetUDP Udp;
-
-  // Network
-  IPAddress broadcastIP;
 
   // RX state
   uint8_t   packetBuffer[ARTNET_MAX_BUFFER];
@@ -83,22 +124,44 @@ private:
   uint16_t lastLength;
 
   // Config / identity
-  static constexpr uint8_t kNumPhysicalOutputs = 8; // always advertise 8 ports
   uint16_t startUniverse = 0; // base universe for OUT0
-  uint8_t  upo = 1; // universes-per-output (>=1)
+  uint8_t  upo = 1;           // universes-per-output (>=1)
+  uint16_t refreshHz = 44;
   char     shortName[18] = "SkyLED Node";
   char     longName[64]  = "SkyLED Node 8 x Art-Net Outputs by DESORB";
+  uint16_t reportCode = RC_POWER_OK;
+  char     reportText[48] = "OK";
+  bool     locateMode = false;
+  uint16_t replyCounter = 0;  // the [nnnn] in NodeReport, 0..9999
 
-  // Tracking: has each physical output seen data since boot?
-  bool portHadData[kNumPhysicalOutputs] = {false,false,false,false,false,false,false,false};
+  // Per-output activity: "ArtDmx data is being output" (GoodOutputA bit 7) for 3 s after data
+  uint32_t portLastDataMs[kNumPhysicalOutputs] = {0};
+  bool     portSeen[kNumPhysicalOutputs] = {false};
+  uint8_t  lastActivityMask = 0;
+
+  // Delayed replies to ArtPoll and on-change subscribers
+  PendingReply pending[kMaxPending];
+  Subscriber   subscribers[kMaxSubscribers];
+  bool         changeDirty = false;
+  uint32_t     changeDueMs = 0;
+  uint32_t     lastChangeSentMs = 0;
+  bool         seeded = false;
 
   // Callbacks
   ArtDmxCallback  artDmxCallback  = nullptr;
   ArtSyncCallback artSyncCallback = nullptr;
 
   // Helpers
-  void  sendPollReply(IPAddress toIp);
-  int8_t universeToPortIndex(uint16_t universe) const; // -1 if outside any port range
+  uint16_t portAddress(uint8_t port) const { return (uint16_t)((startUniverse + port * upo) & 0x7FFF); }
+  uint8_t  activityMask(uint32_t now) const;
+  uint8_t  buildPages(Page *pages) const;
+  bool     pageInRange(const Page &pg, uint16_t bottom, uint16_t top) const;
+  void     handlePoll();
+  void     queueReply(IPAddress to, bool targeted, uint16_t bottom, uint16_t top);
+  void     touchSubscriber(IPAddress ip);
+  void     sendPollReply(IPAddress to, bool targeted = false, uint16_t bottom = 0, uint16_t top = 0);
+  void     sendPage(IPAddress to, const Page &pg, uint8_t bindIndex, uint8_t activeMask);
+  int8_t   universeToPortIndex(uint16_t universe) const; // -1 if outside any port range
 };
 
 #endif // ARTNET_H
