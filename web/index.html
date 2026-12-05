@@ -82,6 +82,12 @@
         <div class="hint">0.0.0.0 = no gateway (normal for a closed Art-Net network). A changed address is applied
           immediately and must be <b>confirmed from the new address within 60&nbsp;s</b>; otherwise the node
           goes back to the previous settings by itself.</div>
+        <label class="check">
+          <input name="keep" type="checkbox"> <b>Keep without confirming</b>
+        </label>
+        <div class="hint">Tick this when you are setting the node up for <b>another network</b> that this computer
+          cannot reach. The new address is saved at once and the node does <b>not</b> go back, so check it
+          carefully. If a node is lost this way, hold its button (or use the SD flag file) to reset it.</div>
       </fieldset>
 
       <fieldset>

@@ -122,6 +122,9 @@ class H(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             new = dict(state["cfg"])
+            keep = body.pop("keep", False)
+            if not isinstance(keep, bool):
+                return self.err(400, "keep must be true or false.")
             for k, v in body.items():
                 if k not in new:
                     return self.err(400, "Unknown field '%s'" % k)
@@ -136,10 +139,12 @@ class H(BaseHTTPRequestHandler):
             net = any(new[k] != state["cfg"][k] for k in ("ipbase", "subnet", "gateway"))
             restart = new["colororder"] != state["cfg"]["colororder"]
             state["cfg"] = new
-            if net:
+            kept = net and keep  # "keep": saved at once, no confirmation window
+            if net and not kept:
                 state["pending_until"] = now + 60
             ip = node_ip()
-            return self.send(200, {"ok": True, "net": net, "restart": restart, "newIp": ip, "newUrl": "http://%s/#confirm" % self.headers.get("Host", ip)})
+            return self.send(200, {"ok": True, "net": net, "restart": restart and not net, "kept": kept, "runtime": True, "newIp": ip,
+                                   "newUrl": "http://%s/#confirm" % self.headers.get("Host", ip)})
         if path == "/api/confirm":
             was = state["pending_until"] > now
             state["pending_until"] = 0

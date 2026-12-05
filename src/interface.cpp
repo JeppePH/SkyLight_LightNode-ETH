@@ -4,7 +4,8 @@
 //   GET  /app.css, /app.js its assets
 //   GET  /api/status       live state (polled by the dashboard once a second)
 //   GET  /api/config       the editable settings
-//   POST /api/config       change settings (JSON, only the fields that are present)
+//   POST /api/config       change settings (JSON, only the fields that are present). A network change is
+//                          confirmed from the new address within 60 s, or, with "keep":true, saved at once
 //   POST /api/confirm      confirm a pending network change (commit-confirm)
 //   POST /api/identify     {"on":true,"seconds":60} flashes the status LEDs so the node can be found
 //   POST /api/restart      restart the node
@@ -232,6 +233,7 @@ static void hConfigPost(const Request &req, Response &res)
     long nHz = updateSpeed, nStart = startUniverse;
     String nShort = customShortName, nLong = customLongName;
     bool nRemote = remoteProgEnabled;
+    bool keep = false; // save a network change right away instead of waiting for a confirmation
     String err;
 
     for (int i = 0; i < n && err.length() == 0; ++i)
@@ -302,6 +304,13 @@ static void hConfigPost(const Request &req, Response &res)
             else
                 nRemote = fl.flag;
         }
+        else if (!strcmp(k, "keep"))
+        {
+            if (fl.type != jl::Type::Bool)
+                err = "keep must be true or false.";
+            else
+                keep = fl.flag;
+        }
         else
         {
             err = String("Unknown field '") + k + "'.";
@@ -337,9 +346,19 @@ static void hConfigPost(const Request &req, Response &res)
     customShortName = nShort;
     customLongName = nLong;
     remoteProgEnabled = nRemote;
+    // A network change is applied live by the main loop and normally persisted only once it is confirmed
+    // from the new address (commit-confirm). With "keep" it is persisted at once instead: for a node that is
+    // being set up for ANOTHER network that this computer cannot reach, so nothing could ever confirm it.
+    // (A node that ends up unreachable is recovered with Safe mode / Factory reset, see the README.)
+    const bool kept = netChanged && keep;
     if (netChanged)
-        netTxnBegin(nBase, nMask, nGw); // applied live by the main loop; persisted only once confirmed
-    configSave();                       // runtime fields now; network fields only if/when confirmed
+    {
+        netTxnBegin(nBase, nMask, nGw);
+        if (kept)
+            netTxnConfirm(); // saves everything, the new network included
+    }
+    if (!kept)
+        configSave(); // runtime fields now; network fields only if/when confirmed
     if (runtimeChanged)
         gRuntimeApplyRequested = true;
     if (orderChanged)
@@ -347,11 +366,13 @@ static void hConfigPost(const Request &req, Response &res)
 
     const IPAddress predicted = assignedFromBaseAndOffset(baseIP, dipOffset);
     const String predictedStr = ipToString(predicted);
-    Serial.printf("[Web] config saved%s%s%s\n", netChanged ? " | network change -> " : "",
-                  netChanged ? predictedStr.c_str() : "", orderChanged ? " | restart for color order" : "");
+    Serial.printf("[Web] config saved%s%s%s%s\n", netChanged ? " | network change -> " : "",
+                  netChanged ? predictedStr.c_str() : "", kept ? " (kept without confirmation)" : "",
+                  orderChanged ? " | restart for color order" : "");
 
     jl::Writer w(res.buf, res.cap);
     w.beginObject().boolean("ok", true).boolean("net", netChanged).boolean("restart", orderChanged && !netChanged);
+    w.boolean("kept", kept);
     w.boolean("runtime", runtimeChanged);
     w.str("newIp", predictedStr.c_str());
     w.str("newUrl", (String("http://") + predictedStr + "/#confirm").c_str());

@@ -215,6 +215,7 @@
     form.shortname.placeholder = c.defaultShort;
     form.longname.placeholder = c.defaultLong;
     form.remoteprog.checked = c.remoteprog;
+    form.keep.checked = false; // never carried over from a previous edit
     countChars();
     if (S.st) setText('assigned', assignedIp(c.ipbase, S.st.net.offset));
     formMsg();
@@ -278,6 +279,7 @@
       longname: form.longname.value.trim(),
       remoteprog: form.remoteprog.checked,
     };
+    if (form.keep.checked) body.keep = true;
     if (!Number.isInteger(body.updateSpeed) || !Number.isInteger(body.startuni)) {
       formMsg('Update speed and first universe must be whole numbers.');
       return;
@@ -298,6 +300,13 @@
       return;
     }
     const d = r.data;
+    if (d.kept) {
+      // Saved for good: this computer is not expected to reach the new address, so do not follow it.
+      form.keep.checked = false;
+      formMsg('Saved. The node now uses ' + d.newIp + ' and keeps it. It will stop answering here; ' +
+        'connect it to the network that address belongs to.', 'ok');
+      return;
+    }
     if (d.net) {
       S.busy = true;
       overlay('Moving to ' + d.newIp + ' \u2026 opening it in a few seconds. The node reverts to its old address by itself ' +

@@ -86,6 +86,12 @@ static const char kPageHtml[] = R"SKYWEB(<!doctype html>
         <div class="hint">0.0.0.0 = no gateway (normal for a closed Art-Net network). A changed address is applied
           immediately and must be <b>confirmed from the new address within 60&nbsp;s</b>; otherwise the node
           goes back to the previous settings by itself.</div>
+        <label class="check">
+          <input name="keep" type="checkbox"> <b>Keep without confirming</b>
+        </label>
+        <div class="hint">Tick this when you are setting the node up for <b>another network</b> that this computer
+          cannot reach. The new address is saved at once and the node does <b>not</b> go back, so check it
+          carefully. If a node is lost this way, hold its button (or use the SD flag file) to reset it.</div>
       </fieldset>
 
       <fieldset>
@@ -439,6 +445,7 @@ static const char kPageJs[] = R"SKYWEB((() => {
     form.shortname.placeholder = c.defaultShort;
     form.longname.placeholder = c.defaultLong;
     form.remoteprog.checked = c.remoteprog;
+    form.keep.checked = false; // never carried over from a previous edit
     countChars();
     if (S.st) setText('assigned', assignedIp(c.ipbase, S.st.net.offset));
     formMsg();
@@ -502,6 +509,7 @@ static const char kPageJs[] = R"SKYWEB((() => {
       longname: form.longname.value.trim(),
       remoteprog: form.remoteprog.checked,
     };
+    if (form.keep.checked) body.keep = true;
     if (!Number.isInteger(body.updateSpeed) || !Number.isInteger(body.startuni)) {
       formMsg('Update speed and first universe must be whole numbers.');
       return;
@@ -522,6 +530,13 @@ static const char kPageJs[] = R"SKYWEB((() => {
       return;
     }
     const d = r.data;
+    if (d.kept) {
+      // Saved for good: this computer is not expected to reach the new address, so do not follow it.
+      form.keep.checked = false;
+      formMsg('Saved. The node now uses ' + d.newIp + ' and keeps it. It will stop answering here; ' +
+        'connect it to the network that address belongs to.', 'ok');
+      return;
+    }
     if (d.net) {
       S.busy = true;
       overlay('Moving to ' + d.newIp + ' \u2026 opening it in a few seconds. The node reverts to its old address by itself ' +
