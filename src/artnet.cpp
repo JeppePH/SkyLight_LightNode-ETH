@@ -326,14 +326,14 @@ void Artnet::handleAddress()
     }
 
     // Port-Address of the page named by BindIndex (0 or 1 = root)
-    Page pages[kNumPhysicalOutputs];
+    Page pages[kMaxUniverses];
     const uint8_t nPages = buildPages(pages);
     const uint8_t bind = b[13];
     const uint8_t pageIdx = (bind <= 1) ? 0 : (uint8_t)(bind - 1);
     if (pageIdx < nPages)
     {
         const Page &pg = pages[pageIdx];
-        const uint16_t cur = portAddress(pg.firstPort);
+        const uint16_t cur = universeAddress(pg.firstUni);
         uint8_t net = (cur >> 8) & 0x7F, sub = (cur >> 4) & 0x0F, uni = cur & 0x0F;
         bool touched = false;
         if (b[12] & 0x80)  { net = b[12] & 0x7F;  touched = true; }
@@ -342,9 +342,9 @@ void Artnet::handleAddress()
         if (touched)
         {
             const int32_t pa = ((int32_t)net << 8) | ((int32_t)sub << 4) | uni;
-            const int32_t first = pa - (int32_t)pg.firstPort * upo; // universe of OUT0
+            const int32_t first = pa - (int32_t)pg.firstUni; // universe of OUT0
             // The whole block of 8 outputs must stay inside the 15-bit Port-Address space
-            if (first >= 0 && first + (int32_t)kNumPhysicalOutputs * upo <= 0x8000 && first != startUniverse)
+            if (first >= 0 && first + (int32_t)universeCount() <= 0x8000 && first != startUniverse)
             {
                 req.setStartUniverse = true;
                 req.startUniverse = (uint16_t)first;
@@ -424,7 +424,7 @@ void Artnet::handlePoll()
 
     if (targeted)
     {
-        Page pages[kNumPhysicalOutputs];
+        Page pages[kMaxUniverses];
         const uint8_t n = buildPages(pages);
         bool any = false;
         for (uint8_t i = 0; i < n && !any; ++i)
@@ -491,68 +491,35 @@ void Artnet::touchSubscriber(IPAddress ip)
 }
 
 // ---------- Private: ArtPollReply ----------
-// Group the 8 outputs into reply pages (BindIndex 1..n): up to 4 ports per page, all in the same
-// Net + Sub-Net because the reply only carries one NetSwitch/SubSwitch plus a low nibble per port.
-uint8_t Artnet::buildPages(Page *pages) const
-{
-    uint8_t n = 0;
-    for (uint8_t i = 0; i < kNumPhysicalOutputs; ++i)
-    {
-        if (n > 0)
-        {
-            Page &cur = pages[n - 1];
-            if (cur.count < kPortsPerPage && (portAddress(cur.firstPort) >> 4) == (portAddress(i) >> 4))
-            {
-                cur.count++;
-                continue;
-            }
-        }
-        pages[n].firstPort = i;
-        pages[n].count = 1;
-        n++;
-    }
-    return n;
-}
-
-// Does any universe this page listens to fall in [bottom..top]? (a page covers its ports' whole UPO blocks)
-bool Artnet::pageInRange(const Page &pg, uint16_t bottom, uint16_t top) const
-{
-    if (bottom > top)
-    {
-        const uint16_t t = bottom;
-        bottom = top;
-        top = t;
-    }
-    const uint32_t lo = portAddress(pg.firstPort);
-    const uint32_t hi = (uint32_t)portAddress(pg.firstPort + pg.count - 1) + upo - 1;
-    return lo <= top && hi >= bottom;
-}
-
+// The reply pages (BindIndex 1..n) come from artpages.h: ALL the universes of the node, four per page.
+// At 4 universes per output that is 32 ports = 8 pages.
 void Artnet::sendPollReply(IPAddress to, bool targeted, uint16_t bottom, uint16_t top)
 {
     // Spec: ArtPollReply is UNICAST to the controller (broadcast is not allowed).
-    Page pages[kNumPhysicalOutputs];
+    Page pages[kMaxUniverses];
     const uint8_t nPages = buildPages(pages);
     const uint8_t active = activityMask(millis());
 
     replyCounter = (replyCounter + 1) % 10000; // NodeReport [nnnn]: one tick per answer
-    bool first = true;
+    uint8_t sent = 0;
     for (uint8_t i = 0; i < nPages; ++i)
     {
         if (targeted && !pageInRange(pages[i], bottom, top))
             continue;
-        if (!first)
+        if (sent > 0)
         {
             // If the controller's MAC is not in our ARP table yet (right after boot or a re-address),
             // lwIP parks only ONE packet while it asks for it, and a newer packet replaces the older.
-            // Give that ARP exchange ~1.5 ms to finish (keeping the stack running) so page 1
-            // is not lost when page 2 follows immediately.
+            // Give that ARP exchange ~1.5 ms to finish (keeping the stack running) so page 1 is not
+            // lost when page 2 follows immediately. Once the MAC is known the remaining pages only need
+            // a short gap so the Ethernet transmit ring can drain: up to 8 pages cost ~3 ms in total.
+            const uint32_t gapUs = (sent == 1) ? 1500 : 250;
             const uint32_t t = micros();
-            while ((uint32_t)(micros() - t) < 1500)
+            while ((uint32_t)(micros() - t) < gapUs)
                 Ethernet.loop();
         }
-        first = false;
         sendPage(to, pages[i], (uint8_t)(i + 1), active);
+        sent++;
     }
 }
 
@@ -583,7 +550,7 @@ void Artnet::sendPage(IPAddress to, const Page &pg, uint8_t bindIndex, uint8_t a
     p[17] = kArtFwVersionLo;
 
     // NetSwitch / SubSwitch: bits 14-8 / 7-4 of the page's first Port-Address
-    const uint16_t firstPA = portAddress(pg.firstPort);
+    const uint16_t firstPA = universeAddress(pg.firstUni);
     p[18] = (uint8_t)((firstPA >> 8) & 0x7F);
     p[19] = (uint8_t)((firstPA >> 4) & 0x0F);
 
@@ -614,11 +581,12 @@ void Artnet::sendPage(IPAddress to, const Page &pg, uint8_t bindIndex, uint8_t a
     p[173] = pg.count;
     for (uint8_t i = 0; i < pg.count; ++i)
     {
-        const uint8_t port = pg.firstPort + i;
+        const uint8_t uni = pg.firstUni + i;              // this port = one universe of the node
+        const uint8_t out = uni / upo;                    // the LED output that universe belongs to
         p[174 + i] = 0x80;                                // PortTypes: outputs DMX data from Art-Net
         p[178 + i] = 0x08;                                // GoodInput: input disabled
-        p[182 + i] = ((activeMask >> port) & 1) ? 0x80 : 0; // GoodOutputA bit 7: data is being output
-        p[190 + i] = (uint8_t)(portAddress(port) & 0x0F); // SwOut: low nibble of the Port-Address
+        p[182 + i] = ((activeMask >> out) & 1) ? 0x80 : 0; // GoodOutputA bit 7: data is being output
+        p[190 + i] = (uint8_t)(universeAddress(uni) & 0x0F); // SwOut: low nibble of the Port-Address
         p[213 + i] = 0x80;                                // GoodOutputB bit 7: RDM disabled
     }
 

@@ -1,4 +1,5 @@
-// Host (PC) unit tests for the pure web logic: src/jsonlite.h and src/httplite.h.
+// Host (PC) unit tests for the pure logic headers: src/jsonlite.h, src/httplite.h (web) and
+// src/artpages.h (which universes the ArtPollReply advertises).
 //
 //   g++ -std=c++17 -Wall -Wextra -I src tools/host_tests/web_logic_test.cpp -o web_logic_test && ./web_logic_test
 //   (or run tools/host_tests/run.sh)
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <string>
 
+#include "artpages.h"
 #include "httplite.h"
 #include "jsonlite.h"
 
@@ -251,11 +253,92 @@ static void testHttp()
     CHECK(!hl::originMatchesHost("http://2.0.0.1011", "2.0.0.101"));
 }
 
+// ---- ArtPollReply universe pages ---------------------------------------------
+static void testArtPages()
+{
+    using namespace artpages;
+    Page pages[kMaxUniverses];
+
+    // Whatever the universes-per-output and first universe: every universe is listed exactly once,
+    // in order, at most 4 to a page, and a page never crosses a 16-universe (sub-net) boundary.
+    const uint16_t starts[] = {0, 1, 3, 4, 13, 14, 15, 16, 17, 28, 31, 32, 100, 255, 256, 32736, 32760, 32767};
+    for (uint8_t upo = 1; upo <= 4; ++upo)
+    {
+        for (uint16_t start : starts)
+        {
+            const uint8_t total = universeCount(upo);
+            CHECK(total == 8 * upo);
+            const uint8_t n = build(start, upo, pages);
+            CHECK(n >= (total + 3) / 4 && n <= kMaxUniverses);
+            uint8_t covered = 0;
+            bool ok = true;
+            for (uint8_t p = 0; p < n; ++p)
+            {
+                const Page &pg = pages[p];
+                ok = ok && pg.count >= 1 && pg.count <= kPortsPerPage && pg.firstUni == covered;
+                for (uint8_t j = 0; j < pg.count; ++j)
+                {
+                    ok = ok && (address(start, pg.firstUni + j) >> 4) == (address(start, pg.firstUni) >> 4);
+                    ok = ok && address(start, pg.firstUni + j) == (uint16_t)(address(start, pg.firstUni) + j);
+                }
+                covered = (uint8_t)(covered + pg.count);
+            }
+            CHECK(ok);
+            CHECK(covered == total);
+        }
+    }
+
+    // The common case: first universe 0, so every page is a clean group of four
+    const uint8_t expectPages[5] = {0, 2, 4, 6, 8};
+    for (uint8_t upo = 1; upo <= 4; ++upo)
+    {
+        const uint8_t n = build(0, upo, pages);
+        CHECK(n == expectPages[upo]);
+        bool four = true;
+        for (uint8_t p = 0; p < n; ++p)
+            four = four && pages[p].count == 4;
+        CHECK(four);
+    }
+
+    // UPO 4 from universe 0 is universes 0..31 in 8 pages: the node lists them all
+    build(0, 4, pages);
+    CHECK(pages[0].firstUni == 0 && pages[7].firstUni == 28 && pages[7].count == 4);
+    CHECK(address(0, 31) == 31);
+
+    // Starting at 14 the 16-universe boundary splits a page: 14-15 | 16-19 | 20-21
+    CHECK(build(14, 1, pages) == 3);
+    CHECK(pages[0].firstUni == 0 && pages[0].count == 2);
+    CHECK(pages[1].firstUni == 2 && pages[1].count == 4);
+    CHECK(pages[2].firstUni == 6 && pages[2].count == 2);
+
+    // Low nibble of the address is what a page carries per port (SwOut)
+    CHECK((address(14, 0) & 0x0F) == 14 && (address(14, 2) & 0x0F) == 0);
+
+    // The 15-bit Port-Address wraps instead of overflowing, and a page never holds the wrap
+    CHECK(address(32767, 1) == 0);
+    CHECK(build(32767, 1, pages) >= 3);
+    CHECK(pages[0].count == 1);
+
+    // Targeted ArtPoll: does a page overlap [bottom..top]? (bounds may arrive swapped)
+    build(0, 4, pages);
+    CHECK(inRange(0, pages[1], 5, 5));
+    CHECK(inRange(0, pages[1], 7, 4));
+    CHECK(inRange(0, pages[1], 0, 100));
+    CHECK(!inRange(0, pages[1], 8, 100));
+    CHECK(!inRange(0, pages[1], 0, 3));
+    CHECK(inRange(0, pages[0], 0, 0) && !inRange(0, pages[1], 0, 0));
+    CHECK(inRange(0, pages[7], 31, 31) && !inRange(0, pages[7], 32, 40));
+
+    // Universes per output outside 1..4 is clamped, never overflows the page array
+    CHECK(universeCount(0) == 8 && universeCount(9) == 32);
+}
+
 int main()
 {
     testWriter();
     testParser();
     testHttp();
+    testArtPages();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

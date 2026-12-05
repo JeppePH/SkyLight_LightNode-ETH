@@ -770,8 +770,30 @@ static void runRefreshBenchmark()
     SCB_AIRCR = 0x05FA0004;
 }
 
-// Tiny line-based serial console. Only the exact word BENCH does anything, so a stray keypress
-// in a serial monitor can never blank the LEDs.
+// FACTORY over USB serial: the reset for boards with neither the recovery button nor an SD card.
+// Same effect as the button's Factory reset: the saved settings are erased (the MAC identity is
+// kept) and the node restarts on the factory network, 2.0.0.100 + its DIP address.
+// It is destructive, so it takes two steps: the first FACTORY only arms it for 15 s.
+static void serialFactoryReset()
+{
+    static uint32_t armedAt = 0;
+    const uint32_t now = millis();
+    if (!armedAt || (uint32_t)(now - armedAt) > 15000)
+    {
+        armedAt = now ? now : 1;
+        Serial.println("[Reset] This erases ALL saved settings (IP, names, first universe, colour order, ...).");
+        Serial.println("[Reset] The node then restarts on 2.0.0.100 + its DIP address. Type FACTORY again within 15 s to do it.");
+        return;
+    }
+    Serial.println("[Reset] FACTORY: erasing the saved settings and restarting ...");
+    configEraseSaved();
+    Serial.flush();
+    delay(300);
+    SCB_AIRCR = 0x05FA0004;
+}
+
+// Tiny line-based serial console. Only the exact words below do anything, so a stray keypress
+// in a serial monitor can never blank the LEDs or erase the settings.
 static void pollSerialCommands()
 {
     static char buf[16];
@@ -784,6 +806,15 @@ static void pollSerialCommands()
             buf[n] = '\0';
             if (n && strcasecmp(buf, "BENCH") == 0)
                 runRefreshBenchmark();
+            else if (n && strcasecmp(buf, "FACTORY") == 0)
+                serialFactoryReset();
+            else if (n && strcasecmp(buf, "HELP") == 0)
+            {
+                Serial.println("Commands (type the word and press Enter):");
+                Serial.println("  HELP     this list");
+                Serial.println("  BENCH    refresh-rate test (LEDs go dark for ~15 s, then the node restarts)");
+                Serial.println("  FACTORY  erase the saved settings and restart on 2.0.0.100 + DIP address (asks twice)");
+            }
             n = 0;
         }
         else if (n < sizeof(buf) - 1)

@@ -110,8 +110,10 @@ The leftmost switch of a group is its lowest bit. DIP changes are applied live, 
   maximum for your UPO is allowed, but the dashboard warns, and the node simply runs at its maximum.
 - **Timed mode** refreshes at the update speed. **Sync mode** shows a frame when `ArtSync` arrives, and falls
   back to the update speed if no ArtSync comes.
-- **ArtPollReply** lists the first universe of each output. It carries the short and long names, firmware
-  version, indicator state and a node report.
+- **ArtPollReply** lists **every universe** of every output as a port (controllers such as MadMapper only send
+  to universes they see listed). Four ports fit in one reply, so at 4 universes per output the node answers a
+  poll with 8 replies (BindIndex 1 to 8). A reply never spans a 16-universe sub-net boundary. It also carries the
+  short and long names, firmware version, indicator state and a node report.
 - **ArtAddress** can set the names, the first universe (through the port-address) and the Locate / Mute indicators.
 - **ArtIpProg** can set the IP over the network (see [Network and addressing](#network-and-addressing)).
   Both are refused in Safe mode, and both can be switched off with **Allow remote programming** (default on).
@@ -209,6 +211,11 @@ A node can always be brought back to a known state without a reflash.
 **SD card (v2.3 and v2.32):** put an empty file named `SAFE.TXT` or `FACTORY.TXT` on the card and power up. The
 file is removed after it is used, so it only works once.
 
+**USB serial (any board, no button or SD card needed):** connect USB, open the serial port at 115200 baud, type
+`FACTORY` and press Enter. The node asks you to confirm: type `FACTORY` again within 15 seconds. It then erases
+the saved settings (the MAC is kept) and restarts on `2.0.0.100` plus its DIP address, the same as a button
+Factory reset. A stray first `FACTORY` does nothing, because it only arms the reset for 15 seconds.
+
 ## Configuration storage
 
 Settings live in **internal flash** (EEPROM emulation, CRC-checked). The SD card is only an optional channel:
@@ -226,9 +233,15 @@ mDNS host name and the page title.
 USB serial, 115200 baud. The log shows boot, network, config and recovery events, and `Art-Net Poll received`
 for each poll.
 
-**`BENCH`** (type it and press Enter, or run `tools/refresh_test.ps1 -Port COM6`) measures, for each UPO, the
-fastest possible refresh and what the node's scheduler delivers at the configured update speed. The LEDs stay
-black, it refuses to run while Art-Net data is flowing, and the node restarts when it is done.
+Commands (type the word and press Enter; anything else is ignored). The first line sent right after the port is
+opened is sometimes lost by the USB link, so if a command gets no reply, send it once more:
+
+- **`HELP`** lists the commands.
+- **`BENCH`** (or run `tools/refresh_test.ps1 -Port COM6`) measures, for each UPO, the fastest possible refresh
+  and what the node's scheduler delivers at the configured update speed. The LEDs stay black, it refuses to run
+  while Art-Net data is flowing, and the node restarts when it is done.
+- **`FACTORY`** erases the saved settings and restarts on the factory network. It asks you to type it twice
+  (see [Recovery](#recovery)).
 
 ## Development
 

@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <QNEthernet.h>
+#include "artpages.h"
 using namespace qindesign::network;
 
 // ---------- Art-Net constants ----------
@@ -120,8 +121,8 @@ public:
   inline void setArtIpProgCallback(ArtIpProgCallback cb) { artIpProgCallback = cb; }
 
 private:
-  static constexpr uint8_t  kNumPhysicalOutputs   = 8;     // always advertise 8 ports
-  static constexpr uint8_t  kPortsPerPage         = 4;     // ArtPollReply carries max 4 ports
+  static constexpr uint8_t  kNumPhysicalOutputs   = artpages::kOutputs;      // LED outputs
+  static constexpr uint8_t  kMaxUniverses         = artpages::kMaxUniverses; // 32, every one is advertised
   static constexpr uint8_t  kMaxSubscribers       = 4;     // controllers asking for on-change replies
   static constexpr uint8_t  kMaxPending           = 4;     // delayed poll replies in flight
   static constexpr uint32_t kMaxReplyDelayMs      = 1000;  // spec: random delay of up to 1 s
@@ -130,9 +131,10 @@ private:
   static constexpr size_t   kRxQueuePackets       = 64;    // UDP receive queue: a 32-universe frame + polls
   static constexpr uint32_t kMinChangeIntervalMs  = 250;   // coalesce on-change replies
 
-  // One ArtPollReply carries up to 4 ports that share Net + Sub-Net (they only have the
-  // low nibble of their universe each), so a page may not straddle a 16-universe boundary.
-  struct Page { uint8_t firstPort; uint8_t count; };
+  // Every universe the node listens to is advertised as one Art-Net "port" (controllers such as
+  // MadMapper only send to universes they see listed), four per ArtPollReply page. The grouping
+  // lives in artpages.h so it can be unit-tested on the PC.
+  using Page = artpages::Page;
 
   struct PendingReply {
     bool      used = false;
@@ -195,10 +197,15 @@ private:
   // Helpers
   void     handleAddress();
   void     handleIpProg();
-  uint16_t portAddress(uint8_t port) const { return (uint16_t)((startUniverse + port * upo) & 0x7FFF); }
+  // Port-Address of the node's i-th universe (i = 0 .. universeCount()-1); output n owns i = n*upo .. n*upo+upo-1
+  uint16_t universeAddress(uint16_t i) const { return artpages::address(startUniverse, i); }
+  uint8_t  universeCount() const { return artpages::universeCount(upo); }
   uint8_t  activityMask(uint32_t now) const;
-  uint8_t  buildPages(Page *pages) const;
-  bool     pageInRange(const Page &pg, uint16_t bottom, uint16_t top) const;
+  uint8_t  buildPages(Page *pages) const { return artpages::build(startUniverse, upo, pages); }
+  bool     pageInRange(const Page &pg, uint16_t bottom, uint16_t top) const
+  {
+    return artpages::inRange(startUniverse, pg, bottom, top);
+  }
   void     handlePoll();
   void     queueReply(IPAddress to, bool targeted, uint16_t bottom, uint16_t top);
   void     touchSubscriber(IPAddress ip);
