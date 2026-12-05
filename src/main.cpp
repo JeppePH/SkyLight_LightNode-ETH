@@ -46,6 +46,7 @@ static RunMode gMode = MODE_ART_SYNC;
 static volatile bool gGotArtSync = false;
 static volatile bool gFrameDirty = false;
 static unsigned long lastLatchMs = 0;
+static uint32_t gLatchCount = 0; // frames pushed to the LEDs (used by the BENCH refresh-rate test)
 
 static bool gLinkUp = false;
 static uint32_t gLastLinkCheckMs = 0;
@@ -614,6 +615,7 @@ static void latchIfDue()
     if (shouldLatch)
     {
         leds->show();
+        gLatchCount++;
         gFrameDirty = false;
         gGotArtSync = false;
         lastLatchMs = now;
@@ -685,6 +687,110 @@ static void runTestRainbow()
 
     // Slow temporal advance (smaller step = slower)
     h = (uint16_t)((h + 1) & 0xFF);
+}
+
+// ================== REFRESH-RATE BENCHMARK ==================
+// Type BENCH + Enter on the USB serial port (or run tools/refresh_test.ps1). For each universes-
+// per-output setting (UPO 1..4 = 170/340/510/680 LEDs per strip) it measures:
+//   A) the fastest the LEDs can be refreshed: back-to-back OctoWS2811 show() for 1 s
+//      (physical limit: ledsPerStrip * 30 us + 300 us reset, so 185 / 95 / 64 / 48 Hz)
+//   B) what the node's own scheduler (latchIfDue) delivers at the configured Update Speed for 2 s
+// LEDs stay black, the DIP-selected UPO is not touched, and the node RESTARTS when done so the
+// OctoWS2811 DMA state is clean again. Refused while Art-Net data is flowing (never blanks a show).
+static void runRefreshBenchmark()
+{
+    if (gLastArtNetMs != 0 && (millis() - gLastArtNetMs) < 5000)
+    {
+        Serial.println("[Bench] refused: Art-Net data is flowing - stop the stream first.");
+        return;
+    }
+    const uint16_t target = updateSpeed ? updateSpeed : 60;
+    Serial.printf("[Bench] BEGIN - update speed %u Hz. LEDs blank, node unresponsive for ~15 s, then it restarts.\n",
+                  (unsigned)target);
+    Serial.println("BENCH-COLUMNS,upo,leds_per_strip,avg_us,min_us,max_us,theory_us,max_hz_x100,target_hz,paced_hz_x100");
+
+    for (uint8_t upo = 1; upo <= 4; ++upo)
+    {
+        gUniversesPerOut = upo;
+        gLedsPerStrip = (uint16_t)(LEDS_PER_UNI * upo);
+        initOcto(); // same re-init the DIP switches trigger
+        for (uint32_t i = 0; i < (uint32_t)gLedsPerStrip * kNumOutputs; ++i)
+            leds->setPixel((int)i, 0, 0, 0);
+
+        // ---- A) back-to-back show(): the physical maximum ----
+        for (uint8_t i = 0; i < 3; ++i)
+            leds->show(); // warm-up, also drains whatever initOcto() started
+        uint32_t frames = 0, minUs = 0xFFFFFFFFu, maxUs = 0;
+        const uint32_t tStart = micros();
+        uint32_t tPrev = tStart;
+        while ((uint32_t)(micros() - tStart) < 1000000u)
+        {
+            leds->show(); // blocks until the previous frame + reset gap is done
+            const uint32_t now = micros();
+            const uint32_t d = now - tPrev;
+            tPrev = now;
+            if (d < minUs)
+                minUs = d;
+            if (d > maxUs)
+                maxUs = d;
+            frames++;
+        }
+        const uint32_t elapsedUs = tPrev - tStart; // exactly `frames` frame periods
+        const uint32_t avgUs = frames ? elapsedUs / frames : 0;
+        const uint32_t theoryUs = (uint32_t)gLedsPerStrip * 3u * 10u + 300u;
+        const uint32_t maxHzX100 = avgUs ? (uint32_t)(100000000ull / avgUs) : 0;
+
+        // ---- B) the real scheduler at the configured Update Speed ----
+        gMode = MODE_ART_TIMED;
+        gFrameDirty = true;
+        lastLatchMs = millis();
+        const uint32_t c0 = gLatchCount;
+        const uint32_t m0 = millis();
+        uint32_t m1 = m0;
+        while ((m1 = millis()) - m0 < 2000)
+        {
+            Ethernet.loop(); // keep the stack serviced like the real loop does
+            latchIfDue();
+        }
+        const uint32_t pacedHzX100 = (uint32_t)(((uint64_t)(gLatchCount - c0) * 100000ull) / (m1 - m0));
+
+        Serial.printf("BENCH,%u,%u,%lu,%lu,%lu,%lu,%lu,%u,%lu\n", (unsigned)upo, (unsigned)gLedsPerStrip,
+                      (unsigned long)avgUs, (unsigned long)minUs, (unsigned long)maxUs, (unsigned long)theoryUs,
+                      (unsigned long)maxHzX100, (unsigned)target, (unsigned long)pacedHzX100);
+        Serial.flush();
+    }
+
+    Serial.println("BENCH-DONE - restarting the node");
+    Serial.flush();
+    delay(300);
+    SCB_AIRCR = 0x05FA0004;
+}
+
+// Tiny line-based serial console. Only the exact word BENCH does anything, so a stray keypress
+// in a serial monitor can never blank the LEDs.
+static void pollSerialCommands()
+{
+    static char buf[16];
+    static uint8_t n = 0;
+    while (Serial.available())
+    {
+        const char c = (char)Serial.read();
+        if (c == '\n' || c == '\r')
+        {
+            buf[n] = '\0';
+            if (n && strcasecmp(buf, "BENCH") == 0)
+                runRefreshBenchmark();
+            n = 0;
+        }
+        else if (n < sizeof(buf) - 1)
+        {
+            buf[n++] = c;
+        }
+        else
+        {
+            n = 0; // overlong line: not a command
+        }
+    }
 }
 
 // ================== SETUP / LOOP ==================
@@ -795,6 +901,7 @@ void setup()
 void loop()
 {
     Ethernet.loop();   // <-- IMPORTANT: services the TCP/IP timers and RX
+    pollSerialCommands(); // "BENCH" = refresh-rate test (see runRefreshBenchmark)
     gDip.update();     // DIP live update
     handleWebServer(); // <-- poll the web server every frame
 
