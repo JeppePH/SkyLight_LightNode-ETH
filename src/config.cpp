@@ -572,11 +572,18 @@ bool parseMAC(const String &s, uint8_t out[6])
     return false;
 }
 
-// Teensy 4.x fuse MAC (IMXRT OCOTP) - present on every Teensy 4.1
+// Teensy 4.x fuse MAC (IMXRT OCOTP) - programmed by PJRC on every Teensy 4.1 (04:E9:E5:xx:xx:xx,
+// unique per board). Same registers QNEthernet and the Teensy USB serial number use.
+//
+// History: this used to read 0x401F4410 / 0x401F4414. Those are NOT the MAC fuses: 0x...4410 is
+// OCOTP_CFG0 (low half of the chip's unique ID) and 0x...4414 is only its "SET" alias, so both reads
+// returned the same word. The MAC came out as [X>>8, X, X>>24, X>>16, X>>8, X] - no PJRC OUI, the
+// last two bytes repeating the first two, and only 16 bits of variety in the name (SkyLED-xxxx),
+// so two nodes could easily end up with the same name or even the same MAC.
 static bool readFuseMAC(uint8_t out[6])
 {
-    const uint32_t mac1 = *(volatile const uint32_t *)0x401F4410; // high 16 bits + OUI
-    const uint32_t mac0 = *(volatile const uint32_t *)0x401F4414; // low 32 bits
+    const uint32_t mac1 = HW_OCOTP_MAC1; // 0x401F4630: OUI + high 16 bits
+    const uint32_t mac0 = HW_OCOTP_MAC0; // 0x401F4620: low 32 bits
 
     out[0] = (mac1 >> 8) & 0xFF;
     out[1] = mac1 & 0xFF;

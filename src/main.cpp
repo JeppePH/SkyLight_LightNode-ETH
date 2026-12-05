@@ -792,6 +792,50 @@ static void serialFactoryReset()
     SCB_AIRCR = 0x05FA0004;
 }
 
+// STATUS over USB serial: what network the node is on right now (read-only, safe any time).
+static void printSerialStatus()
+{
+    NodeStatus st;
+    collectNodeStatus(st);
+
+    static const char *const kMode[] = {"Art-Net, timed", "Art-Net, sync (ArtSync)", "test: white", "test: rainbow"};
+    static const char *const kBoot[] = {"normal boot", "SAFE mode (saved settings ignored)", "FACTORY boot"};
+
+    const IPAddress live = Ethernet.localIP();
+    const IPAddress ctl = artnet.lastRemote();
+
+    Serial.println();
+    Serial.printf("[Status] %s  (%s.local)  fw %u.%u, built %s, up %lu s\n", deviceName().c_str(),
+                  deviceHostname().c_str(), (unsigned)kArtFwVersionHi, (unsigned)kArtFwVersionLo, __DATE__,
+                  (unsigned long)(millis() / 1000UL));
+    Serial.printf("  MAC        %s\n", macToString(mac).c_str());
+    Serial.printf("  IP         %s   mask %s   gateway %s\n", ipToString(live).c_str(),
+                  ipToString(Ethernet.subnetMask()).c_str(),
+                  (uint32_t)Ethernet.gatewayIP() ? ipToString(Ethernet.gatewayIP()).c_str() : "none");
+    if (live != staticIP)
+        Serial.printf("  !! wanted  %s (the interface does not have it yet)\n", ipToString(staticIP).c_str());
+    Serial.printf("  Base       %s + DIP offset %u   (DIP 0x%02X)\n", ipToString(baseIP).c_str(), (unsigned)dipOffset,
+                  (unsigned)st.dip);
+    if (st.linkUp)
+        Serial.printf("  Link       up, %d Mbit/s\n", (int)Ethernet.linkSpeed());
+    else
+        Serial.println("  Link       DOWN (no cable or no switch)");
+    Serial.printf("  Config     %s, %s\n", configSourceName(), kBoot[st.recovery <= 2 ? st.recovery : 0]);
+    if (netTxnPending())
+        Serial.printf("  PENDING    unconfirmed network change, rolls back in %lu s (%s)\n",
+                      (unsigned long)netTxnSecondsLeft(), st.txnByArtnet ? "from Art-Net" : "from the web page");
+    Serial.printf("  Art-Net    %s, %u universe(s) per output, first universe %u, %u Hz\n",
+                  kMode[st.mode <= 3 ? st.mode : 0], (unsigned)st.upo, (unsigned)startUniverse, (unsigned)updateSpeed);
+    Serial.printf("  Traffic    last packet from %s, %lu ArtPoll, %lu ArtDmx",
+                  (uint32_t)ctl ? ipToString(ctl).c_str() : "-", (unsigned long)st.pollCount,
+                  (unsigned long)st.dmxPackets);
+    if (st.lastDmxAgeMs == 0xFFFFFFFFu)
+        Serial.println(", no ArtDmx yet");
+    else
+        Serial.printf(", last ArtDmx %lu.%lu s ago\n", (unsigned long)(st.lastDmxAgeMs / 1000UL),
+                      (unsigned long)((st.lastDmxAgeMs % 1000UL) / 100UL));
+}
+
 // Tiny line-based serial console. Only the exact words below do anything, so a stray keypress
 // in a serial monitor can never blank the LEDs or erase the settings.
 static void pollSerialCommands()
@@ -808,10 +852,13 @@ static void pollSerialCommands()
                 runRefreshBenchmark();
             else if (n && strcasecmp(buf, "FACTORY") == 0)
                 serialFactoryReset();
+            else if (n && strcasecmp(buf, "STATUS") == 0)
+                printSerialStatus();
             else if (n && strcasecmp(buf, "HELP") == 0)
             {
                 Serial.println("Commands (type the word and press Enter):");
                 Serial.println("  HELP     this list");
+                Serial.println("  STATUS   current network (IP, mask, gateway, MAC, link) and Art-Net traffic");
                 Serial.println("  BENCH    refresh-rate test (LEDs go dark for ~15 s, then the node restarts)");
                 Serial.println("  FACTORY  erase the saved settings and restart on 2.0.0.100 + DIP address (asks twice)");
             }

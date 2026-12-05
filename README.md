@@ -237,6 +237,10 @@ Commands (type the word and press Enter; anything else is ignored). The first li
 opened is sometimes lost by the USB link, so if a command gets no reply, send it once more:
 
 - **`HELP`** lists the commands.
+- **`STATUS`** prints the network the node is on right now: name, MAC, IP, mask, gateway, the base address and
+  DIP offset it was derived from, link state and speed, where the config came from, a pending (unconfirmed)
+  network change, and the Art-Net mode and traffic counters. It only reads, so it is safe at any time. It is
+  the quickest way to see a node's real address when you cannot reach its web page.
 - **`BENCH`** (or run `tools/refresh_test.ps1 -Port COM6`) measures, for each UPO, the fastest possible refresh
   and what the node's scheduler delivers at the configured update speed. The LEDs stay black, it refuses to run
   while Art-Net data is flowing, and the node restarts when it is done.
