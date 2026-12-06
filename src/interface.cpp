@@ -133,8 +133,9 @@ static void hStatus(const Request &, Response &res)
     const uint32_t maxHz = 1000000u / frameUs;
 
     static const char *const kRecovery[] = {"none", "safe", "factory"};
-    char fw[40];
-    snprintf(fw, sizeof(fw), "%u.%u (built %s)", (unsigned)kArtFwVersionHi, (unsigned)kArtFwVersionLo, __DATE__);
+    char fw[56];
+    snprintf(fw, sizeof(fw), "%u.%u (built %s)", (unsigned)kArtFwVersionHi, (unsigned)kArtFwVersionLo,
+             fwBuildStamp());
 
     jl::Writer w(res.buf, res.cap);
     w.beginObject();
@@ -178,6 +179,7 @@ static void hStatus(const Request &, Response &res)
     w.unum("active", artnet.outputActivity());
     w.boolean("locate", artnet.indicatorMode() == IND_LOCATE);
     w.unum("shown", st.latchCount);
+    w.unum("skipped", st.latchSkipped);
     w.unum("dmx", st.dmxPackets);
     w.unum("polls", st.pollCount);
     w.num("lastDmx", st.lastDmxAgeMs == 0xFFFFFFFFu ? -1L : (long)st.lastDmxAgeMs);

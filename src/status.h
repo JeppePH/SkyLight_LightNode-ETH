@@ -14,6 +14,7 @@ struct NodeStatus
     bool linkUp;
     bool txnByArtnet;       // the pending network change came from ArtIpProg (not from the web UI)
     uint32_t latchCount;    // frames pushed to the LEDs since boot
+    uint32_t latchSkipped;  // latches deferred because the LEDs were still transmitting (asked-for FPS > physical max)
     uint32_t dmxPackets;    // ArtDmx packets that were mapped to an output since boot
     uint32_t pollCount;     // ArtPoll packets received since boot
     uint32_t lastDmxAgeMs;  // ms since the last mapped ArtDmx packet; 0xFFFFFFFF = none yet

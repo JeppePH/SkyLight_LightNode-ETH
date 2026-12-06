@@ -105,7 +105,7 @@ static const char kPageHtml[] = R"SKYWEB(<!doctype html>
         </label>
         <div class="hint">Changing the colour order restarts the node.</div>
         <label>Update speed (Hz)
-          <input name="updateSpeed" type="number" min="1" max="120" inputmode="numeric">
+          <input name="updateSpeed" type="number" min="1" max="250" inputmode="numeric">
         </label>
         <label>First universe
           <input name="startuni" type="number" min="0" max="32767" inputmode="numeric">

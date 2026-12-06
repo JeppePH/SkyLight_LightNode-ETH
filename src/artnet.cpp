@@ -1,5 +1,9 @@
 #include "artnet.h"
 
+// Single source of the build timestamp (see artnet.h). __DATE__/__TIME__ are captured when this file
+// is compiled; every caller reads this one value so the web UI and serial STATUS never disagree.
+const char *fwBuildStamp() { return __DATE__ " " __TIME__; }
+
 // ---------- Ctor ----------
 Artnet::Artnet()
     : packetSize(0),

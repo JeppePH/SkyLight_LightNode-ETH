@@ -48,6 +48,7 @@ static volatile bool gGotArtSync = false;
 static volatile bool gFrameDirty = false;
 static unsigned long lastLatchMs = 0;
 static uint32_t gLatchCount = 0; // frames pushed to the LEDs (used by the BENCH refresh-rate test)
+static uint32_t gLatchSkipped = 0; // latches deferred because the LEDs were still transmitting the last frame
 static uint32_t gDmxPackets = 0; // ArtDmx packets mapped to an output (web dashboard)
 static uint32_t gPollCount = 0;  // ArtPoll packets received (web dashboard)
 
@@ -182,6 +183,18 @@ static void initOcto()
     int cfg = octoConfigFromColorOrder(colorOrder);
     leds = new OctoWS2811(gLedsPerStrip, displayMemory, drawingMemory, cfg, kNumOutputs, (byte *)kDataPins);
     leds->begin();
+
+    // ---- Make the LED refresh immune to Ethernet-induced timing jitter ----
+    // OctoWS2811 clocks the WS281x bits with a scatter-gather DMA whose completion ISR must refill the
+    // bit buffer within ~400 us; if it is late the data line is left high for that chunk and the strip
+    // flashes WHITE for one frame. The library attaches that ISR at the default priority (128), the same
+    // as QNEthernet's ENET interrupt and others, so with the network streaming the refill occasionally
+    // loses the race - which is exactly why the flicker appears only with Art-Net running and never on
+    // the local test patterns. Raise every eDMA channel IRQ above the networking/USB interrupts so the
+    // LED refill always preempts them. The ISR is only a few microseconds, so this starves nothing.
+    for (uint8_t ch = 0; ch < 16; ++ch)
+        NVIC_SET_PRIORITY(IRQ_DMA_CH0 + ch, 16);
+
     leds->show();
 }
 
@@ -603,18 +616,35 @@ static void onDmxFrame(uint16_t uni, uint16_t len, uint8_t /*seq*/, uint8_t *dat
 // ================== LATCH & TEST MODES ==================
 static void latchIfDue()
 {
+    // CRITICAL: never block the main loop inside show(). If the previous frame is still being
+    // clocked out (DMA + the WS2812 reset gap), defer this latch to the next loop pass instead of
+    // busy-waiting. show() itself would otherwise stall the loop for up to a full frame (~20 ms at
+    // UPO 4), during which Ethernet.loop() and the Art-Net receive path do NOT run - so UDP packets
+    // arrive in bursts and a frame can be latched half-updated, which shows up as a brief flash on
+    // whichever strips tore. Deferring instead also self-paces the output at the physical maximum, so
+    // an Update Speed set higher than the strip length can sustain (the 60 Hz default already exceeds
+    // the ~48 Hz ceiling at UPO 4) no longer starves the network stack.
+    if (leds->busy())
+    {
+        gLatchSkipped++;
+        return;
+    }
+
     const unsigned long now = millis();
     const unsigned long period = 1000UL / (updateSpeed ? updateSpeed : 60);
 
-    bool shouldLatch = false;
-    if (gMode == MODE_ART_SYNC)
-    {
-        shouldLatch = (gGotArtSync && gFrameDirty) || ((now - lastLatchMs) >= period && gFrameDirty);
-    }
-    else if (gMode == MODE_ART_TIMED)
-    {
-        shouldLatch = ((now - lastLatchMs) >= period);
-    }
+    // FREE-RUNNING REFRESH (both Art-Net modes). Re-clock the strips every `period` whether or not new
+    // data arrived, self-limited to the physical maximum by the busy() guard above. A white flicker is a
+    // single frame corrupted in transit (almost always the 3.3 V data line sampled marginally by the
+    // first WS281x, not the network): it stays lit until the next show() overwrites it, so the FASTER we
+    // re-clock, the shorter it shows - at the physical max it is gone before the eye catches it. This is
+    // why raising Update Speed hid the flicker; running the refresh free makes that automatic even when
+    // the controller streams slowly or pauses. Re-clocking identical data costs nothing visually.
+    bool shouldLatch = (now - lastLatchMs) >= period;
+
+    // Honor an ArtSync the instant it arrives so a freshly completed frame is not held back by `period`.
+    if (gMode == MODE_ART_SYNC && gGotArtSync && gFrameDirty)
+        shouldLatch = true;
 
     if (shouldLatch)
     {
@@ -806,8 +836,8 @@ static void printSerialStatus()
 
     Serial.println();
     Serial.printf("[Status] %s  (%s.local)  fw %u.%u, built %s, up %lu s\n", deviceName().c_str(),
-                  deviceHostname().c_str(), (unsigned)kArtFwVersionHi, (unsigned)kArtFwVersionLo, __DATE__,
-                  (unsigned long)(millis() / 1000UL));
+                  deviceHostname().c_str(), (unsigned)kArtFwVersionHi, (unsigned)kArtFwVersionLo,
+                  fwBuildStamp(), (unsigned long)(millis() / 1000UL));
     Serial.printf("  MAC        %s\n", macToString(mac).c_str());
     Serial.printf("  IP         %s   mask %s   gateway %s\n", ipToString(live).c_str(),
                   ipToString(Ethernet.subnetMask()).c_str(),
@@ -826,6 +856,14 @@ static void printSerialStatus()
                       (unsigned long)netTxnSecondsLeft(), st.txnByArtnet ? "from Art-Net" : "from the web page");
     Serial.printf("  Art-Net    %s, %u universe(s) per output, first universe %u, %u Hz\n",
                   kMode[st.mode <= 3 ? st.mode : 0], (unsigned)st.upo, (unsigned)startUniverse, (unsigned)updateSpeed);
+    {
+        const uint32_t frameUs = (uint32_t)st.ledsPerOutput * 30u + 300u;
+        const uint32_t maxHz = frameUs ? 1000000u / frameUs : 0;
+        Serial.printf("  Frames     %lu shown, %lu deferred (LEDs still busy); physical max ~%lu Hz at %u LEDs/out%s\n",
+                      (unsigned long)st.latchCount, (unsigned long)st.latchSkipped, (unsigned long)maxHz,
+                      (unsigned)st.ledsPerOutput,
+                      (updateSpeed > maxHz) ? "  <-- Update Speed is above this; lower it" : "");
+    }
     Serial.printf("  Traffic    last packet from %s, %lu ArtPoll, %lu ArtDmx",
                   (uint32_t)ctl ? ipToString(ctl).c_str() : "-", (unsigned long)st.pollCount,
                   (unsigned long)st.dmxPackets);
@@ -886,6 +924,7 @@ void collectNodeStatus(NodeStatus &s)
     s.linkUp = gLinkUp;
     s.txnByArtnet = gTxnByArtnet;
     s.latchCount = gLatchCount;
+    s.latchSkipped = gLatchSkipped;
     s.dmxPackets = gDmxPackets;
     s.pollCount = gPollCount;
     s.lastDmxAgeMs = gLastArtNetMs ? (uint32_t)(millis() - gLastArtNetMs) : 0xFFFFFFFFu;

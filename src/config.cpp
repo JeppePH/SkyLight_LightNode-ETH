@@ -115,8 +115,8 @@ bool validateRuntime(const String &order, long hz, long startUni, const char **w
     const char *msg = nullptr;
     if (!(order == "GRB" || order == "RGB" || order == "BRG"))
         msg = "Color order must be GRB, RGB or BRG.";
-    else if (hz < 1 || hz > 120)
-        msg = "Update speed must be 1-120 Hz.";
+    else if (hz < 1 || hz > 250)
+        msg = "Update speed must be 1-250 Hz.";
     else if (startUni < 0 || startUni > 32767)
         msg = "First universe must be 0-32767.";
     if (msg)

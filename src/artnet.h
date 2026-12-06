@@ -23,9 +23,17 @@ using namespace qindesign::network;
 static const char ART_NET_ID[8] = "Art-Net";
 
 // Node firmware revision reported in ArtPollReply (higher = newer; controllers only use it
-// to decide whether a firmware update should proceed).
+// to decide whether a firmware update should proceed). This is the single source of truth for the
+// firmware version shown everywhere (Art-Net, web UI, serial STATUS) - bump it on every release.
+//   1.1  flicker fix: non-blocking free-running latch, raised eDMA refresh-ISR priority, 250 Hz ceiling
+//   1.0  initial
 constexpr uint8_t kArtFwVersionHi = 1;
-constexpr uint8_t kArtFwVersionLo = 0;
+constexpr uint8_t kArtFwVersionLo = 1;
+
+// Build timestamp ("Mmm dd yyyy hh:mm:ss"), from ONE translation unit so the web UI and the serial
+// STATUS always report the same value. Defined in artnet.cpp, which recompiles whenever the version
+// above changes; do a clean build for a release so the stamp matches the whole binary.
+const char *fwBuildStamp();
 
 // ArtPollReply NodeReport codes (Art-Net 4, Table 3) used by this node
 constexpr uint16_t RC_POWER_OK    = 0x0001; // Power on tests successful / running normally
